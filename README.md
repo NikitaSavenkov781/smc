@@ -27,6 +27,7 @@ cmake --build .
 
 ```cpp
 #include "smc.hpp"
+#include <chrono>
 #include <iostream>
 
 int main() {
@@ -39,7 +40,7 @@ int main() {
     // --- Подписчик ---
     smc::Subscriber<int> sub(mdl, "my_topic");
     int val;
-    if (sub.has_new_data()) {
+    if (sub.wait_for_data(std::chrono::milliseconds(200))) {
         if (sub.read(val)) {
             std::cout << "Получено: " << val << "\n";
         }
@@ -61,6 +62,7 @@ int main() {
 | `read_smc_data<T>(name, out)` | **Проверяемая версия**. Записывает данные в `out` и возвращает `true` при успехе, `false` при ошибке (нет сегмента, несовпадение типа, превышен лимит спинов). |
 | `read_smc_data<T>(name)` | Удобная версия: возвращает значение по умолчанию `T{}` при ошибке. Не позволяет отличить ошибку от корректного нулевого значения. |
 | `has_new_data<T>(name)` | `true`, если с последнего чтения появились новые данные. |
+| `wait_for_new_data<T>(name, timeout)` | Блокирует поток, пока не появятся новые данные или не истечёт `timeout`. `timeout == 0` — проверить один раз. Не потребляет кадр: после `true` нужно вызвать `read_smc_data()`. |
 | `set_type_hash(name, hash)` | Зарегистрировать стабильный хеш типа для региона, чтобы не полагаться на `typeid().name()`. Вызывать один раз перед первой записью. |
 | `get_write_time<T>(name)` | Вернуть `std::optional<uint64_t>` — метку времени записи в наносекундах. Работает только при `SMC_ENABLE_TIMESYNC`. |
 
@@ -71,7 +73,7 @@ smc::Publisher<MyMsg> pub(mdl, "topic_name");
 pub.write(msg);
 
 smc::Subscriber<MyMsg> sub(mdl, "topic_name");
-if (sub.has_new_data()) {
+if (sub.wait_for_data(std::chrono::milliseconds(200))) {
     MyMsg val;
     if (sub.read(val)) {
         // успешно прочитано
@@ -82,6 +84,7 @@ if (sub.has_new_data()) {
 - `write(const T&)` — `bool`, результат записи.
 - `read(T&)` — `bool`, результат чтения. `false` при ошибке (нет сегмента, несовпадение типа, таймаут спина).
 - `has_new_data()` — `bool`, есть ли новые данные с прошлого чтения.
+- `wait_for_data(timeout)` — ждёт новый кадр без опроса в цикле. Писатель будит читателя после публикации. `timeout` нужен, чтобы цикл мог обработать остановку.
 
 Обе обёртки хранят ссылку на объект `smc::smc` и имя региона.
 

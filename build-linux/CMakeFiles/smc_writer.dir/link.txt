@@ -1,0 +1,1 @@
+/usr/bin/c++ CMakeFiles/smc_writer.dir/tests/smc_writer.cpp.o -o smc_writer  libsmc.a -lrt 

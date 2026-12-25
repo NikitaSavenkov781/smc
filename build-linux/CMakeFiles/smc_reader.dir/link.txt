@@ -1,0 +1,1 @@
+/usr/bin/c++ CMakeFiles/smc_reader.dir/tests/smc_reader.cpp.o -o smc_reader  libsmc.a -lrt 

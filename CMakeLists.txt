@@ -11,3 +11,9 @@ target_include_directories(smc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 if(UNIX AND NOT APPLE)
     target_link_libraries(smc PUBLIC rt)
 endif()
+
+add_executable(smc_writer tests/smc_writer.cpp)
+target_link_libraries(smc_writer PRIVATE smc)
+
+add_executable(smc_reader tests/smc_reader.cpp)
+target_link_libraries(smc_reader PRIVATE smc)

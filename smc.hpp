@@ -47,7 +47,12 @@ public:
     {
         static_assert(std::is_trivially_copyable<T>::value, "Data type error: T must be trivially copyable");
         static_assert(std::is_trivially_default_constructible<T>::value, "Data type error: T must be trivially default-constructible");
+        static_assert(!std::is_pointer<T>::value, "Pointers are not allowed");
         static_assert(std::atomic<uint64_t>::is_always_lock_free, "Atomic must be lock-free for shared memory");
+        static_assert(std::atomic<uint32_t>::is_always_lock_free, "atomic<uint32_t> must be lock-free");
+
+        if (!validate_region_name(memory_region_name))
+            return false;
 
         uint64_t current_type_hash = resolve_type_hash<T>(memory_region_name);
 
@@ -68,7 +73,12 @@ public:
 
         // 3. Защита на уровне общей памяти: регион уже занят другим типом?
         uint64_t current_seq = packet->sequence.load(std::memory_order_acquire);
-        if (current_seq > 0)
+        if (current_seq % 2 != 0)
+        {
+            recover_if_writer_dead(packet);
+            current_seq = packet->sequence.load(std::memory_order_acquire);
+        }
+        if (current_seq > 0 && current_seq % 2 == 0)
         {
             if (packet->data_size.load(std::memory_order_acquire) != sizeof(T) ||
                 packet->type_hash.load(std::memory_order_acquire) != current_type_hash)
@@ -81,24 +91,7 @@ public:
             region_types_[memory_region_name] = current_type_hash;
         }
 
-        // 4. Не перезаписывать, если данные не изменились (опционально)
-        if (skip_if_unchanged)
-        {
-            uint64_t s1 = packet->sequence.load(std::memory_order_acquire);
-            if (s1 > 0 && s1 % 2 == 0 &&
-                packet->data_size.load(std::memory_order_acquire) == sizeof(T) &&
-                packet->type_hash.load(std::memory_order_acquire) == current_type_hash)
-            {
-                if (std::memcmp(&packet->payload, &data, sizeof(T)) == 0)
-                {
-                    uint64_t s2 = packet->sequence.load(std::memory_order_acquire);
-                    if (s1 == s2)
-                        return true; // Данные уже актуальны
-                }
-            }
-        }
-
-        // 5. Захват писателя: чётный -> нечётный (CAS)
+        // 4. Захват писателя: чётный -> нечётный (CAS)
         constexpr int max_writer_spins = 100000;
         int writer_spins = 0;
         uint64_t locked_seq = 0;
@@ -108,6 +101,8 @@ public:
             uint64_t expected = packet->sequence.load(std::memory_order_acquire);
             if (expected % 2 != 0)
             {
+                if (recover_if_writer_dead(packet))
+                    continue;
                 writer_spins++;
                 std::this_thread::yield();
                 continue;
@@ -126,7 +121,14 @@ public:
         if (!lock_acquired)
             return false; // Не удалось захватить лок
 
-        // 6. Повторная проверка типа под локом (защита от гонки двух первых писателей)
+        // Публикуем владельца замка до записи payload.
+        // recover_if_writer_dead смотрит на writer_lock_seq: пока он не равен
+        // текущему нечётному sequence, замок ещё не считается опубликованным.
+        packet->writer_pid.store(current_process_id(), std::memory_order_relaxed);
+        packet->writer_start_id.store(current_process_start_id(), std::memory_order_relaxed);
+        packet->writer_lock_seq.store(locked_seq, std::memory_order_release);
+
+        // 5. Повторная проверка типа под локом (защита от гонки двух первых писателей)
         if (packet->data_size.load(std::memory_order_acquire) != 0)
         {
             if (packet->data_size.load(std::memory_order_acquire) != sizeof(T) ||
@@ -134,6 +136,21 @@ public:
             {
                 packet->sequence.store(locked_seq + 1, std::memory_order_release);
                 return false;
+            }
+        }
+
+        // 6. Не перезаписывать, если данные не изменились.
+        // Проверка идёт под локом, чтобы memcmp не гонялся с другим писателем.
+        // Sequence возвращаем к прежнему чётному значению: подписчики не должны
+        // увидеть «новые» данные, если байты не изменились.
+        if (skip_if_unchanged && locked_seq > 1)
+        {
+            if (packet->data_size.load(std::memory_order_acquire) == sizeof(T) &&
+                packet->type_hash.load(std::memory_order_acquire) == current_type_hash &&
+                std::memcmp(&packet->payload, &data, sizeof(T)) == 0)
+            {
+                packet->sequence.store(locked_seq - 1, std::memory_order_release);
+                return true;
             }
         }
 
@@ -149,6 +166,7 @@ public:
 
         // 9. Освобождаем писателя: нечётный -> чётный (данные готовы)
         packet->sequence.store(locked_seq + 1, std::memory_order_release);
+        notify_waiters(packet);
         return true;
     }
 
@@ -157,16 +175,27 @@ public:
     // =======================================================================
 
     template <typename T>
-    bool read_smc_data(const std::string& memory_region_name, T& out)
+    bool read_smc_data(const std::string& memory_region_name, T& out, uint64_t* seq_out = nullptr)
     {
         static_assert(std::is_trivially_copyable<T>::value, "Data type error: T must be trivially copyable");
         static_assert(std::is_trivially_default_constructible<T>::value, "Data type error: T must be trivially default-constructible");
+        static_assert(!std::is_pointer<T>::value, "Pointers are not allowed");
         static_assert(std::atomic<uint64_t>::is_always_lock_free, "Atomic must be lock-free for shared memory");
+
+        if (!validate_region_name(memory_region_name))
+        {
+            out = T{};
+            if (seq_out) *seq_out = 0;
+            return false;
+        }
 
         out = T{};
         void* raw_ptr = get_memory_pointer(memory_region_name, sizeof(SharedPacket<T>), false);
         if (raw_ptr == nullptr)
+        {
+            if (seq_out) *seq_out = 0;
             return false;
+        }
 
         auto* packet = static_cast<SharedPacket<T>*>(raw_ptr);
         uint64_t current_type_hash = resolve_type_hash<T>(memory_region_name);
@@ -178,9 +207,11 @@ public:
         {
             uint64_t seq1 = packet->sequence.load(std::memory_order_acquire);
 
-            // Писатель сейчас меняет данные — ждём
+            // Писатель сейчас меняет данные — ждём или снимаем замок, если он мёртв
             if (seq1 % 2 != 0)
             {
+                if (recover_if_writer_dead(packet))
+                    continue;
                 spin_count++;
                 std::this_thread::yield();
                 continue;
@@ -198,6 +229,7 @@ public:
                     continue;
                 }
                 // Тип стабильно не наш
+                if (seq_out) *seq_out = 0;
                 return false;
             }
 
@@ -212,15 +244,19 @@ public:
 
             if (seq1 == seq2)
             {
-                // Данные целые, фиксируем последовательность
-                std::lock_guard<std::mutex> lock(cache_mutex_);
-                last_read_seq_[memory_region_name] = seq1;
+                // Данные целые, фиксируем последовательность для core has_new_data
+                {
+                    std::lock_guard<std::mutex> lock(cache_mutex_);
+                    last_read_seq_[memory_region_name] = seq1;
+                }
+                if (seq_out) *seq_out = seq1;
                 return true;
             }
 
             spin_count++;
         }
 
+        if (seq_out) *seq_out = 0;
         return false; // Превышено количество спинов — считаем ошибкой
     }
 
@@ -244,53 +280,9 @@ public:
     template <typename T>
     bool has_new_data(const std::string& memory_region_name)
     {
-        static_assert(std::is_trivially_copyable<T>::value, "Data type error: T must be trivially copyable");
-        static_assert(std::atomic<uint64_t>::is_always_lock_free, "Atomic must be lock-free for shared memory");
-
-        void* raw_ptr = get_memory_pointer(memory_region_name, sizeof(SharedPacket<T>), false);
-        if (raw_ptr == nullptr)
-            return false;
-
-        auto* packet = static_cast<SharedPacket<T>*>(raw_ptr);
-        uint64_t current_type_hash = resolve_type_hash<T>(memory_region_name);
-
-        int spin_count = 0;
-        constexpr int max_spins = 10000;
         uint64_t current_seq = 0;
-
-        while (spin_count < max_spins)
-        {
-            uint64_t seq1 = packet->sequence.load(std::memory_order_acquire);
-
-            if (seq1 % 2 != 0)
-            {
-                spin_count++;
-                std::this_thread::yield();
-                continue;
-            }
-
-            if (packet->data_size.load(std::memory_order_acquire) != sizeof(T) ||
-                packet->type_hash.load(std::memory_order_acquire) != current_type_hash)
-            {
-                uint64_t seq2_check = packet->sequence.load(std::memory_order_acquire);
-                if (seq1 != seq2_check)
-                {
-                    spin_count++;
-                    std::this_thread::yield();
-                    continue;
-                }
-                return false;
-            }
-
-            uint64_t seq2 = packet->sequence.load(std::memory_order_acquire);
-            if (seq1 == seq2)
-            {
-                current_seq = seq1;
-                break;
-            }
-
-            spin_count++;
-        }
+        if (!peek_smc_sequence<T>(memory_region_name, current_seq))
+            return false;
 
         uint64_t last_seq = 0;
         {
@@ -304,11 +296,27 @@ public:
     }
 
     // =======================================================================
+    //  Ожидание новых данных.
+    //  Блокирует поток, пока писатель не опубликует новый кадр или не истечёт
+    //  timeout. timeout == 0 означает «проверить один раз, не ждать».
+    //  Не потребляет данные: после true нужно вызвать read_smc_data().
+    // =======================================================================
+
+    template <typename T>
+    bool wait_for_new_data(const std::string& memory_region_name,
+                           std::chrono::milliseconds timeout)
+    {
+        return wait_for_new_data_impl<T>(memory_region_name, timeout, nullptr);
+    }
+
+    // =======================================================================
     //  Стабильный хеш типа (вместо typeid().name())
     // =======================================================================
 
     void set_type_hash(const std::string& region_name, uint64_t hash)
     {
+        if (!validate_region_name(region_name))
+            return;
         std::lock_guard<std::mutex> lock(cache_mutex_);
         region_types_[region_name] = hash;
     }
@@ -320,14 +328,45 @@ public:
     template <typename T>
     std::optional<uint64_t> get_write_time(const std::string& memory_region_name)
     {
+        if (!validate_region_name(memory_region_name))
+            return std::nullopt;
+
         void* raw_ptr = get_memory_pointer(memory_region_name, sizeof(SharedPacket<T>), false);
         if (!raw_ptr)
             return std::nullopt;
 
         auto* packet = static_cast<SharedPacket<T>*>(raw_ptr);
 #ifdef SMC_ENABLE_TIMESYNC
-        return packet->timestamp.load(std::memory_order_acquire);
+        uint64_t current_type_hash = resolve_type_hash<T>(memory_region_name);
+        int spins = 0;
+        constexpr int max_spins = 10000;
+        while (spins < max_spins)
+        {
+            uint64_t seq1 = packet->sequence.load(std::memory_order_acquire);
+            if (seq1 % 2 != 0)
+            {
+                if (recover_if_writer_dead(packet))
+                    continue;
+                spins++;
+                std::this_thread::yield();
+                continue;
+            }
+
+            if (packet->data_size.load(std::memory_order_acquire) != sizeof(T) ||
+                packet->type_hash.load(std::memory_order_acquire) != current_type_hash)
+            {
+                return std::nullopt;
+            }
+
+            uint64_t ts = packet->timestamp.load(std::memory_order_acquire);
+            uint64_t seq2 = packet->sequence.load(std::memory_order_acquire);
+            if (seq1 == seq2)
+                return ts;
+            spins++;
+        }
+        return std::nullopt;
 #else
+        (void)packet;
         return std::nullopt;
 #endif
     }
@@ -358,21 +397,34 @@ public:
     {
     public:
         Subscriber(smc& middleware, std::string region_name)
-            : middleware_(middleware), region_name_(std::move(region_name)) {}
+            : middleware_(middleware), region_name_(std::move(region_name)), last_seq_(0) {}
 
         bool read(T& data)
         {
-            return middleware_.read_smc_data<T>(region_name_, data);
+            uint64_t seq = 0;
+            bool ok = middleware_.read_smc_data<T>(region_name_, data, &seq);
+            if (ok)
+                last_seq_ = seq;
+            return ok;
         }
 
         bool has_new_data()
         {
-            return middleware_.has_new_data<T>(region_name_);
+            uint64_t current_seq = 0;
+            if (!middleware_.peek_smc_sequence<T>(region_name_, current_seq))
+                return false;
+            return (current_seq > 0) && (current_seq != last_seq_);
+        }
+
+        bool wait_for_data(std::chrono::milliseconds timeout)
+        {
+            return middleware_.wait_for_new_data_impl<T>(region_name_, timeout, &last_seq_);
         }
 
     private:
         smc& middleware_;
         std::string region_name_;
+        uint64_t last_seq_;
     };
 
 private:
@@ -390,6 +442,11 @@ private:
 #ifdef SMC_ENABLE_TIMESYNC
         std::atomic<uint64_t> timestamp{0};         // наносекунды с эры system_clock
 #endif
+        std::atomic<uint32_t> writer_pid{0};        // PID процесса, взявшего замок
+        std::atomic<uint64_t> writer_start_id{0};   // start-id процесса, защита от reuse PID
+        std::atomic<uint64_t> writer_lock_seq{0};   // нечётный sequence, для которого опубликован владелец
+        std::atomic<uint32_t> waiters{0};           // сколько потоков сейчас ждут новый кадр
+        std::atomic<uint32_t> notify_seq{0};        // поколение уведомления для futex / WaitOnAddress
         T payload{};                                // полезные данные
     };
 
@@ -410,6 +467,113 @@ private:
     mutable std::mutex cache_mutex_; // защищает все три map-а
 
     void* get_memory_pointer(const std::string& name, size_t size, bool create_if_missing);
+
+    static bool validate_region_name(const std::string& name)
+    {
+        if (name.empty() || name.size() > 64)
+            return false;
+        for (char c : name)
+        {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-'))
+                return false;
+        }
+        return true;
+    }
+
+    template <typename T>
+    bool peek_smc_sequence(const std::string& memory_region_name, uint64_t& seq_out)
+    {
+        static_assert(std::is_trivially_copyable<T>::value, "Data type error: T must be trivially copyable");
+        static_assert(std::atomic<uint64_t>::is_always_lock_free, "Atomic must be lock-free for shared memory");
+
+        seq_out = 0;
+        if (!validate_region_name(memory_region_name))
+            return false;
+
+        void* raw_ptr = get_memory_pointer(memory_region_name, sizeof(SharedPacket<T>), false);
+        if (raw_ptr == nullptr)
+            return false;
+
+        auto* packet = static_cast<SharedPacket<T>*>(raw_ptr);
+        uint64_t current_type_hash = resolve_type_hash<T>(memory_region_name);
+
+        int spin_count = 0;
+        constexpr int max_spins = 10000;
+
+        while (spin_count < max_spins)
+        {
+            uint64_t seq1 = packet->sequence.load(std::memory_order_acquire);
+
+            if (seq1 % 2 != 0)
+            {
+                if (recover_if_writer_dead(packet))
+                    continue;
+                spin_count++;
+                std::this_thread::yield();
+                continue;
+            }
+
+            if (seq1 == 0)
+                return false;
+
+            if (packet->data_size.load(std::memory_order_acquire) != sizeof(T) ||
+                packet->type_hash.load(std::memory_order_acquire) != current_type_hash)
+            {
+                uint64_t seq2_check = packet->sequence.load(std::memory_order_acquire);
+                if (seq1 != seq2_check)
+                {
+                    spin_count++;
+                    std::this_thread::yield();
+                    continue;
+                }
+                return false;
+            }
+
+            uint64_t seq2 = packet->sequence.load(std::memory_order_acquire);
+            if (seq1 == seq2)
+            {
+                seq_out = seq1;
+                return true;
+            }
+
+            spin_count++;
+        }
+
+        return false;
+    }
+
+    template <typename T>
+    bool recover_if_writer_dead(SharedPacket<T>* packet)
+    {
+        uint64_t seq = packet->sequence.load(std::memory_order_acquire);
+        if (seq % 2 == 0)
+            return false;
+
+        // Владелец ещё не опубликовал замок: либо писатель между CAS и store,
+        // либо он упал в этом окне. В обоих случаях сразу снимать замок нельзя:
+        // живой писатель мог только что сделать CAS, а в полях ещё лежит PID предыдущего.
+        uint64_t lock_seq = packet->writer_lock_seq.load(std::memory_order_acquire);
+        if (lock_seq != seq)
+            return false;
+
+        uint32_t pid = packet->writer_pid.load(std::memory_order_acquire);
+        uint64_t start_id = packet->writer_start_id.load(std::memory_order_acquire);
+        if (pid == 0 || writer_still_alive(pid, start_id))
+            return false;
+
+        uint64_t seq_again = packet->sequence.load(std::memory_order_acquire);
+        uint64_t lock_again = packet->writer_lock_seq.load(std::memory_order_acquire);
+        uint32_t pid_again = packet->writer_pid.load(std::memory_order_acquire);
+        uint64_t start_again = packet->writer_start_id.load(std::memory_order_acquire);
+        if (seq_again != seq || lock_again != seq || pid_again != pid || start_again != start_id)
+            return false;
+
+        uint64_t expected = seq;
+        return packet->sequence.compare_exchange_strong(expected, seq + 1,
+                                                        std::memory_order_acq_rel,
+                                                        std::memory_order_acquire);
+    }
 
     // ---- вспомогательные ---------------------------------------------------
 
@@ -442,4 +606,113 @@ private:
         using namespace std::chrono;
         return duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
     }
+
+    static uint32_t current_process_id();
+    static uint64_t current_process_start_id();
+    static bool writer_still_alive(uint32_t pid, uint64_t start_id);
+
+    template <typename T>
+    static void notify_waiters(SharedPacket<T>* packet)
+    {
+        packet->notify_seq.fetch_add(1u, std::memory_order_release);
+        if (packet->waiters.load(std::memory_order_acquire) != 0)
+            wake_u32(&packet->notify_seq);
+    }
+
+    template <typename T>
+    bool wait_for_new_data_impl(const std::string& memory_region_name,
+                                std::chrono::milliseconds timeout,
+                                const uint64_t* last_seq_override)
+    {
+        static_assert(std::is_trivially_copyable<T>::value, "Data type error: T must be trivially copyable");
+        static_assert(std::atomic<uint64_t>::is_always_lock_free, "Atomic must be lock-free for shared memory");
+        static_assert(std::atomic<uint32_t>::is_always_lock_free, "atomic<uint32_t> must be lock-free");
+
+        if (!validate_region_name(memory_region_name))
+            return false;
+
+        const auto start = std::chrono::steady_clock::now();
+        const bool wait_forever = timeout.count() < 0;
+
+        auto remaining_ms = [&]() -> int {
+            if (wait_forever)
+                return -1;
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+            if (elapsed >= timeout)
+                return 0;
+            auto left = timeout - elapsed;
+            int ms = static_cast<int>(left.count());
+            return ms > 0 ? ms : 1;
+        };
+
+        auto has_fresh = [&](uint64_t seq) -> bool {
+            uint64_t last_seq = 0;
+            if (last_seq_override != nullptr)
+            {
+                last_seq = *last_seq_override;
+            }
+            else
+            {
+                std::lock_guard<std::mutex> lock(cache_mutex_);
+                auto it = last_read_seq_.find(memory_region_name);
+                if (it != last_read_seq_.end())
+                    last_seq = it->second;
+            }
+            return (seq > 0) && (seq != last_seq);
+        };
+
+        while (true)
+        {
+            uint64_t current_seq = 0;
+            if (peek_smc_sequence<T>(memory_region_name, current_seq) && has_fresh(current_seq))
+                return true;
+
+            int left_ms = remaining_ms();
+            if (!wait_forever && left_ms == 0)
+                return false;
+
+            void* raw_ptr = get_memory_pointer(memory_region_name, sizeof(SharedPacket<T>), false);
+            if (raw_ptr == nullptr)
+            {
+                // Регион ещё не создан писателем: ждём коротко и пробуем снова.
+                int slice_ms = 5;
+                if (!wait_forever && left_ms < slice_ms)
+                    slice_ms = left_ms;
+                std::this_thread::sleep_for(std::chrono::milliseconds(slice_ms));
+                continue;
+            }
+
+            auto* packet = static_cast<SharedPacket<T>*>(raw_ptr);
+            packet->waiters.fetch_add(1u, std::memory_order_acq_rel);
+
+            current_seq = 0;
+            if (peek_smc_sequence<T>(memory_region_name, current_seq) && has_fresh(current_seq))
+            {
+                packet->waiters.fetch_sub(1u, std::memory_order_acq_rel);
+                return true;
+            }
+
+            uint32_t observed = packet->notify_seq.load(std::memory_order_acquire);
+            current_seq = 0;
+            if (peek_smc_sequence<T>(memory_region_name, current_seq) && has_fresh(current_seq))
+            {
+                packet->waiters.fetch_sub(1u, std::memory_order_acq_rel);
+                return true;
+            }
+
+            left_ms = remaining_ms();
+            if (!wait_forever && left_ms == 0)
+            {
+                packet->waiters.fetch_sub(1u, std::memory_order_acq_rel);
+                return false;
+            }
+
+            wait_u32(&packet->notify_seq, observed, left_ms);
+            packet->waiters.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+    }
+
+    static void wait_u32(std::atomic<uint32_t>* word, uint32_t expected, int timeout_ms);
+    static void wake_u32(std::atomic<uint32_t>* word);
 };
