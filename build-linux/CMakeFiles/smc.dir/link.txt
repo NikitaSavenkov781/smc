@@ -1,2 +1,0 @@
-/usr/bin/ar qc libsmc.a CMakeFiles/smc.dir/smc.cpp.o
-/usr/bin/ranlib libsmc.a

@@ -1,3 +1,0 @@
-C:/wss/smc_ws/smc/build/CMakeFiles/smc.dir
-C:/wss/smc_ws/smc/build/CMakeFiles/edit_cache.dir
-C:/wss/smc_ws/smc/build/CMakeFiles/rebuild_cache.dir

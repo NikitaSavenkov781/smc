@@ -1,0 +1,36 @@
+# Каталоги сборки
+build/
+build-linux/
+build-*/
+cmake-build-*/
+
+# Артефакты CMake
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+cmake_install.cmake
+CTestTestfile.cmake
+Makefile
+compile_commands.json
+install_manifest.txt
+CMakeUserPresets.json
+
+# Объектные файлы и библиотеки
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.dylib
+*.exe
+*.out
+*.pdb
+*.ilk
+
+# Прочее
+.cache/
+.idea/
+.vscode/
+*.swp
+*~
