@@ -42,4 +42,5 @@ set(CMAKE_DEPEND_INFO_FILES
   "CMakeFiles/smc.dir/DependInfo.cmake"
   "CMakeFiles/smc_writer.dir/DependInfo.cmake"
   "CMakeFiles/smc_reader.dir/DependInfo.cmake"
+  "CMakeFiles/smc_vuln_tests.dir/DependInfo.cmake"
   )

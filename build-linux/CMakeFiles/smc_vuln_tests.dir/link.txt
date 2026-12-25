@@ -1,0 +1,1 @@
+/usr/bin/c++ CMakeFiles/smc_vuln_tests.dir/tests/smc_vuln_tests.cpp.o -o smc_vuln_tests  libsmc.a -lpthread -lrt 

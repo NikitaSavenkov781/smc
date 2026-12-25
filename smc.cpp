@@ -23,6 +23,7 @@
 #endif
 
 #ifndef _WIN32
+
 namespace
 {
 uint64_t process_start_id_of(uint32_t pid)
@@ -210,6 +211,58 @@ bool smc::writer_still_alive(uint32_t pid, uint64_t start_id)
     if (current_start == 0)
         return false;
     return current_start == start_id;
+#endif
+}
+
+uint64_t smc::monotonic_time_ns()
+{
+#ifdef _WIN32
+    LARGE_INTEGER freq{};
+    LARGE_INTEGER now{};
+    if (!::QueryPerformanceFrequency(&freq) || !::QueryPerformanceCounter(&now) || freq.QuadPart == 0)
+        return 0;
+    return static_cast<uint64_t>((now.QuadPart * 1000000000ULL) / static_cast<uint64_t>(freq.QuadPart));
+#else
+    timespec ts{};
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+#endif
+}
+
+bool smc::unlink_region(const std::string& memory_region_name)
+{
+    if (!validate_region_name(memory_region_name))
+        return false;
+
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        auto it = regions_cache_.find(memory_region_name);
+        if (it != regions_cache_.end())
+        {
+            RegionInfo& info = it->second;
+#ifdef _WIN32
+            if (info.ptr)
+                UnmapViewOfFile(info.ptr);
+            if (info.handle)
+                CloseHandle(info.handle);
+#else
+            if (info.ptr)
+                munmap(info.ptr, info.size);
+            if (info.fd != -1)
+                close(info.fd);
+#endif
+            regions_cache_.erase(it);
+        }
+        last_read_seq_.erase(memory_region_name);
+        region_types_.erase(memory_region_name);
+    }
+
+#ifdef _WIN32
+    return true;
+#else
+    std::string posix_name = "/" + memory_region_name;
+    return ::shm_unlink(posix_name.c_str()) == 0 || errno == ENOENT;
 #endif
 }
 

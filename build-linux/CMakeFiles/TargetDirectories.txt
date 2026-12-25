@@ -1,5 +1,7 @@
 /home/aerobot/smc/build-linux/CMakeFiles/smc.dir
 /home/aerobot/smc/build-linux/CMakeFiles/smc_writer.dir
 /home/aerobot/smc/build-linux/CMakeFiles/smc_reader.dir
+/home/aerobot/smc/build-linux/CMakeFiles/smc_vuln_tests.dir
+/home/aerobot/smc/build-linux/CMakeFiles/test.dir
 /home/aerobot/smc/build-linux/CMakeFiles/edit_cache.dir
 /home/aerobot/smc/build-linux/CMakeFiles/rebuild_cache.dir

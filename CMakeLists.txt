@@ -17,3 +17,12 @@ target_link_libraries(smc_writer PRIVATE smc)
 
 add_executable(smc_reader tests/smc_reader.cpp)
 target_link_libraries(smc_reader PRIVATE smc)
+
+add_executable(smc_vuln_tests tests/smc_vuln_tests.cpp)
+target_link_libraries(smc_vuln_tests PRIVATE smc)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(smc_vuln_tests PRIVATE pthread)
+endif()
+
+enable_testing()
+add_test(NAME smc_vuln_tests COMMAND smc_vuln_tests)

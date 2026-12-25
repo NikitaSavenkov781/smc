@@ -78,12 +78,14 @@ public:
             recover_if_writer_dead(packet);
             current_seq = packet->sequence.load(std::memory_order_acquire);
         }
-        if (current_seq > 0 && current_seq % 2 == 0)
+        if (current_seq > 0 && packet->data_size.load(std::memory_order_acquire) != 0)
         {
             if (packet->data_size.load(std::memory_order_acquire) != sizeof(T) ||
                 packet->type_hash.load(std::memory_order_acquire) != current_type_hash)
                 return false; // Топик занят другим типом!
         }
+        if (!claim_or_check_owner(packet))
+            return false;
 
         // Запоминаем тип в локальный кэш
         {
@@ -124,11 +126,12 @@ public:
         // Публикуем владельца замка до записи payload.
         // recover_if_writer_dead смотрит на writer_lock_seq: пока он не равен
         // текущему нечётному sequence, замок ещё не считается опубликованным.
+        packet->lock_started_ns.store(monotonic_time_ns(), std::memory_order_release);
         packet->writer_pid.store(current_process_id(), std::memory_order_relaxed);
         packet->writer_start_id.store(current_process_start_id(), std::memory_order_relaxed);
         packet->writer_lock_seq.store(locked_seq, std::memory_order_release);
 
-        // 5. Повторная проверка типа под локом (защита от гонки двух первых писателей)
+        // 5. Повторная проверка типа и владельца под локом
         if (packet->data_size.load(std::memory_order_acquire) != 0)
         {
             if (packet->data_size.load(std::memory_order_acquire) != sizeof(T) ||
@@ -138,33 +141,46 @@ public:
                 return false;
             }
         }
+        if (!claim_or_check_owner(packet))
+        {
+            packet->sequence.store(locked_seq + 1, std::memory_order_release);
+            return false;
+        }
+
+        uint32_t published = packet->published_slot.load(std::memory_order_acquire);
+        if (published > 2)
+            published = 0;
 
         // 6. Не перезаписывать, если данные не изменились.
-        // Проверка идёт под локом, чтобы memcmp не гонялся с другим писателем.
-        // Sequence возвращаем к прежнему чётному значению: подписчики не должны
-        // увидеть «новые» данные, если байты не изменились.
-        if (skip_if_unchanged && locked_seq > 1)
+        if (skip_if_unchanged && locked_seq > 1 &&
+            packet->frame_valid.load(std::memory_order_acquire) != 0)
         {
             if (packet->data_size.load(std::memory_order_acquire) == sizeof(T) &&
                 packet->type_hash.load(std::memory_order_acquire) == current_type_hash &&
-                std::memcmp(&packet->payload, &data, sizeof(T)) == 0)
+                std::memcmp(&packet->payload[published], &data, sizeof(T)) == 0)
             {
                 packet->sequence.store(locked_seq - 1, std::memory_order_release);
                 return true;
             }
         }
 
-        // 7. Записываем метаданные и полезные данные
+        // 7. Пишем в свободный слот, опубликованный кадр читатели не трогаем.
+        uint32_t next_slot = (published + 1u) % 3u;
+        std::memcpy(&packet->payload[next_slot], &data, sizeof(T));
+        uint64_t checksum = checksum_bytes(&packet->payload[next_slot], sizeof(T));
+
         packet->data_size.store(static_cast<uint32_t>(sizeof(T)), std::memory_order_release);
         packet->type_hash.store(current_type_hash, std::memory_order_release);
-        std::memcpy(&packet->payload, &data, sizeof(T));
+        packet->payload_checksum.store(checksum, std::memory_order_release);
+        packet->published_slot.store(next_slot, std::memory_order_release);
+        packet->frame_valid.store(1u, std::memory_order_release);
+        packet->owner_pid.store(current_process_id(), std::memory_order_release);
+        packet->owner_start_id.store(current_process_start_id(), std::memory_order_release);
 
-        // 8. Тайм‑метка (опционально)
 #ifdef SMC_ENABLE_TIMESYNC
         packet->timestamp.store(get_current_time_ns(), std::memory_order_release);
 #endif
 
-        // 9. Освобождаем писателя: нечётный -> чётный (данные готовы)
         packet->sequence.store(locked_seq + 1, std::memory_order_release);
         notify_waiters(packet);
         return true;
@@ -201,55 +217,61 @@ public:
         uint64_t current_type_hash = resolve_type_hash<T>(memory_region_name);
 
         int spin_count = 0;
-        constexpr int max_spins = 10000; // Защита от зависания при краше писателя
+        constexpr int max_spins = 10000;
 
         while (spin_count < max_spins)
         {
+            recover_if_writer_dead(packet);
+
             uint64_t seq1 = packet->sequence.load(std::memory_order_acquire);
-
-            // Писатель сейчас меняет данные — ждём или снимаем замок, если он мёртв
-            if (seq1 % 2 != 0)
+            uint64_t stable_seq = (seq1 % 2 == 0) ? seq1 : (seq1 > 0 ? seq1 - 1 : 0);
+            if (stable_seq == 0 || packet->frame_valid.load(std::memory_order_acquire) == 0)
             {
-                if (recover_if_writer_dead(packet))
-                    continue;
-                spin_count++;
-                std::this_thread::yield();
-                continue;
-            }
-
-            // Проверка метаданных типа внутри seqlock
-            if (packet->data_size.load(std::memory_order_acquire) != sizeof(T) ||
-                packet->type_hash.load(std::memory_order_acquire) != current_type_hash)
-            {
-                uint64_t seq2_check = packet->sequence.load(std::memory_order_acquire);
-                if (seq1 != seq2_check)
+                if (seq1 % 2 != 0)
                 {
                     spin_count++;
                     std::this_thread::yield();
                     continue;
                 }
-                // Тип стабильно не наш
                 if (seq_out) *seq_out = 0;
                 return false;
             }
 
-            std::memcpy(&out, &packet->payload, sizeof(T));
+            if (packet->data_size.load(std::memory_order_acquire) != sizeof(T) ||
+                packet->type_hash.load(std::memory_order_acquire) != current_type_hash)
+            {
+                if (seq_out) *seq_out = 0;
+                return false;
+            }
+
+            uint32_t slot = packet->published_slot.load(std::memory_order_acquire);
+            if (slot > 2)
+            {
+                spin_count++;
+                continue;
+            }
+
+            std::memcpy(&out, &packet->payload[slot], sizeof(T));
+            uint64_t checksum = checksum_bytes(&out, sizeof(T));
 
 #ifdef SMC_ENABLE_TIMESYNC
-            // Считываем метку времени (необязательно, для возраст‑аналитики)
             (void)packet->timestamp.load(std::memory_order_acquire);
 #endif
 
+            uint32_t slot_after = packet->published_slot.load(std::memory_order_acquire);
+            uint64_t stored_checksum = packet->payload_checksum.load(std::memory_order_acquire);
+            uint32_t valid_after = packet->frame_valid.load(std::memory_order_acquire);
             uint64_t seq2 = packet->sequence.load(std::memory_order_acquire);
+            uint64_t stable_seq2 = (seq2 % 2 == 0) ? seq2 : (seq2 > 0 ? seq2 - 1 : 0);
 
-            if (seq1 == seq2)
+            if (slot == slot_after && valid_after != 0 && checksum == stored_checksum &&
+                stable_seq == stable_seq2)
             {
-                // Данные целые, фиксируем последовательность для core has_new_data
                 {
                     std::lock_guard<std::mutex> lock(cache_mutex_);
-                    last_read_seq_[memory_region_name] = seq1;
+                    last_read_seq_[memory_region_name] = stable_seq;
                 }
-                if (seq_out) *seq_out = seq1;
+                if (seq_out) *seq_out = stable_seq;
                 return true;
             }
 
@@ -257,7 +279,7 @@ public:
         }
 
         if (seq_out) *seq_out = 0;
-        return false; // Превышено количество спинов — считаем ошибкой
+        return false;
     }
 
     // =======================================================================
@@ -320,6 +342,26 @@ public:
         std::lock_guard<std::mutex> lock(cache_mutex_);
         region_types_[region_name] = hash;
     }
+
+    template <typename T>
+    bool publisher_alive(const std::string& memory_region_name)
+    {
+        if (!validate_region_name(memory_region_name))
+            return false;
+
+        void* raw_ptr = get_memory_pointer(memory_region_name, sizeof(SharedPacket<T>), false);
+        if (raw_ptr == nullptr)
+            return false;
+
+        auto* packet = static_cast<SharedPacket<T>*>(raw_ptr);
+        uint32_t pid = packet->owner_pid.load(std::memory_order_acquire);
+        uint64_t start_id = packet->owner_start_id.load(std::memory_order_acquire);
+        if (pid == 0)
+            return false;
+        return writer_still_alive(pid, start_id);
+    }
+
+    bool unlink_region(const std::string& memory_region_name);
 
     // =======================================================================
     //  Метка времени записи (только при SMC_ENABLE_TIMESYNC)
@@ -445,9 +487,15 @@ private:
         std::atomic<uint32_t> writer_pid{0};        // PID процесса, взявшего замок
         std::atomic<uint64_t> writer_start_id{0};   // start-id процесса, защита от reuse PID
         std::atomic<uint64_t> writer_lock_seq{0};   // нечётный sequence, для которого опубликован владелец
+        std::atomic<uint64_t> lock_started_ns{0};   // CLOCK_MONOTONIC момента захвата замка
+        std::atomic<uint32_t> owner_pid{0};         // PID последнего успешного писателя
+        std::atomic<uint64_t> owner_start_id{0};    // start-id владельца топика
+        std::atomic<uint64_t> payload_checksum{0};  // FNV-1a опубликованного слота
+        std::atomic<uint32_t> frame_valid{0};       // 1 = опубликован целый кадр
+        std::atomic<uint32_t> published_slot{0};    // индекс слота 0..2
         std::atomic<uint32_t> waiters{0};           // сколько потоков сейчас ждут новый кадр
         std::atomic<uint32_t> notify_seq{0};        // поколение уведомления для futex / WaitOnAddress
-        T payload{};                                // полезные данные
+        T payload[3]{};                             // тройной буфер: читатель не пересекается с писателем
     };
 
     struct RegionInfo
@@ -505,23 +553,13 @@ private:
         {
             uint64_t seq1 = packet->sequence.load(std::memory_order_acquire);
 
-            if (seq1 % 2 != 0)
-            {
-                if (recover_if_writer_dead(packet))
-                    continue;
-                spin_count++;
-                std::this_thread::yield();
-                continue;
-            }
+            recover_if_writer_dead(packet);
+            seq1 = packet->sequence.load(std::memory_order_acquire);
+            uint64_t stable_seq = (seq1 % 2 == 0) ? seq1 : (seq1 > 0 ? seq1 - 1 : 0);
 
-            if (seq1 == 0)
-                return false;
-
-            if (packet->data_size.load(std::memory_order_acquire) != sizeof(T) ||
-                packet->type_hash.load(std::memory_order_acquire) != current_type_hash)
+            if (stable_seq == 0 || packet->frame_valid.load(std::memory_order_acquire) == 0)
             {
-                uint64_t seq2_check = packet->sequence.load(std::memory_order_acquire);
-                if (seq1 != seq2_check)
+                if (seq1 % 2 != 0)
                 {
                     spin_count++;
                     std::this_thread::yield();
@@ -530,10 +568,17 @@ private:
                 return false;
             }
 
-            uint64_t seq2 = packet->sequence.load(std::memory_order_acquire);
-            if (seq1 == seq2)
+            if (packet->data_size.load(std::memory_order_acquire) != sizeof(T) ||
+                packet->type_hash.load(std::memory_order_acquire) != current_type_hash)
             {
-                seq_out = seq1;
+                return false;
+            }
+
+            uint64_t seq2 = packet->sequence.load(std::memory_order_acquire);
+            uint64_t stable_seq2 = (seq2 % 2 == 0) ? seq2 : (seq2 > 0 ? seq2 - 1 : 0);
+            if (stable_seq == stable_seq2)
+            {
+                seq_out = stable_seq;
                 return true;
             }
 
@@ -550,29 +595,44 @@ private:
         if (seq % 2 == 0)
             return false;
 
-        // Владелец ещё не опубликовал замок: либо писатель между CAS и store,
-        // либо он упал в этом окне. В обоих случаях сразу снимать замок нельзя:
-        // живой писатель мог только что сделать CAS, а в полях ещё лежит PID предыдущего.
-        uint64_t lock_seq = packet->writer_lock_seq.load(std::memory_order_acquire);
-        if (lock_seq != seq)
-            return false;
+        constexpr uint64_t lock_timeout_ns = 500000000ULL; // 500 мс
+        uint64_t started = packet->lock_started_ns.load(std::memory_order_acquire);
+        uint64_t now = monotonic_time_ns();
+        bool timed_out = (started == 0) || (now >= started && (now - started) > lock_timeout_ns);
 
+        uint64_t lock_seq = packet->writer_lock_seq.load(std::memory_order_acquire);
         uint32_t pid = packet->writer_pid.load(std::memory_order_acquire);
         uint64_t start_id = packet->writer_start_id.load(std::memory_order_acquire);
-        if (pid == 0 || writer_still_alive(pid, start_id))
+
+        bool unpublished = (lock_seq != seq) || (started == 0);
+        bool owner_dead = (pid == 0) || !writer_still_alive(pid, start_id);
+        if (!timed_out && (unpublished || !owner_dead))
             return false;
 
         uint64_t seq_again = packet->sequence.load(std::memory_order_acquire);
-        uint64_t lock_again = packet->writer_lock_seq.load(std::memory_order_acquire);
-        uint32_t pid_again = packet->writer_pid.load(std::memory_order_acquire);
-        uint64_t start_again = packet->writer_start_id.load(std::memory_order_acquire);
-        if (seq_again != seq || lock_again != seq || pid_again != pid || start_again != start_id)
+        if (seq_again != seq)
             return false;
 
         uint64_t expected = seq;
         return packet->sequence.compare_exchange_strong(expected, seq + 1,
                                                         std::memory_order_acq_rel,
                                                         std::memory_order_acquire);
+    }
+
+    template <typename T>
+    bool claim_or_check_owner(SharedPacket<T>* packet)
+    {
+        uint32_t owner_pid = packet->owner_pid.load(std::memory_order_acquire);
+        uint64_t owner_start = packet->owner_start_id.load(std::memory_order_acquire);
+        if (owner_pid == 0)
+            return true;
+
+        uint32_t self_pid = current_process_id();
+        uint64_t self_start = current_process_start_id();
+        if (owner_pid == self_pid && (owner_start == 0 || owner_start == self_start))
+            return true;
+
+        return !writer_still_alive(owner_pid, owner_start);
     }
 
     // ---- вспомогательные ---------------------------------------------------
@@ -610,13 +670,25 @@ private:
     static uint32_t current_process_id();
     static uint64_t current_process_start_id();
     static bool writer_still_alive(uint32_t pid, uint64_t start_id);
+    static uint64_t monotonic_time_ns();
+
+    static uint64_t checksum_bytes(const void* data, size_t size)
+    {
+        const auto* bytes = static_cast<const unsigned char*>(data);
+        uint64_t hash = 14695981039346656037ULL;
+        for (size_t i = 0; i < size; ++i)
+        {
+            hash ^= static_cast<uint64_t>(bytes[i]);
+            hash *= 1099511628211ULL;
+        }
+        return hash;
+    }
 
     template <typename T>
     static void notify_waiters(SharedPacket<T>* packet)
     {
         packet->notify_seq.fetch_add(1u, std::memory_order_release);
-        if (packet->waiters.load(std::memory_order_acquire) != 0)
-            wake_u32(&packet->notify_seq);
+        wake_u32(&packet->notify_seq);
     }
 
     template <typename T>

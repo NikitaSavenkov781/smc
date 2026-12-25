@@ -65,6 +65,16 @@ CMAKE_BINARY_DIR = /home/aerobot/smc/build-linux
 #=============================================================================
 # Targets provided globally by CMake.
 
+# Special rule for the target test
+test:
+	@$(CMAKE_COMMAND) -E cmake_echo_color --switch=$(COLOR) --cyan "Running tests..."
+	/home/aerobot/.local/lib/python3.10/site-packages/cmake/data/bin/ctest --force-new-ctest-process $(ARGS)
+.PHONY : test
+
+# Special rule for the target test
+test/fast: test
+.PHONY : test/fast
+
 # Special rule for the target edit_cache
 edit_cache:
 	@$(CMAKE_COMMAND) -E cmake_echo_color --switch=$(COLOR) --cyan "No interactive CMake dialog available..."
@@ -155,6 +165,19 @@ smc_reader/fast:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/smc_reader.dir/build.make CMakeFiles/smc_reader.dir/build
 .PHONY : smc_reader/fast
 
+#=============================================================================
+# Target rules for targets named smc_vuln_tests
+
+# Build rule for target.
+smc_vuln_tests: cmake_check_build_system
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/Makefile2 smc_vuln_tests
+.PHONY : smc_vuln_tests
+
+# fast build rule for target.
+smc_vuln_tests/fast:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/smc_vuln_tests.dir/build.make CMakeFiles/smc_vuln_tests.dir/build
+.PHONY : smc_vuln_tests/fast
+
 smc.o: smc.cpp.o
 .PHONY : smc.o
 
@@ -203,6 +226,30 @@ tests/smc_reader.cpp.s:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/smc_reader.dir/build.make CMakeFiles/smc_reader.dir/tests/smc_reader.cpp.s
 .PHONY : tests/smc_reader.cpp.s
 
+tests/smc_vuln_tests.o: tests/smc_vuln_tests.cpp.o
+.PHONY : tests/smc_vuln_tests.o
+
+# target to build an object file
+tests/smc_vuln_tests.cpp.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/smc_vuln_tests.dir/build.make CMakeFiles/smc_vuln_tests.dir/tests/smc_vuln_tests.cpp.o
+.PHONY : tests/smc_vuln_tests.cpp.o
+
+tests/smc_vuln_tests.i: tests/smc_vuln_tests.cpp.i
+.PHONY : tests/smc_vuln_tests.i
+
+# target to preprocess a source file
+tests/smc_vuln_tests.cpp.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/smc_vuln_tests.dir/build.make CMakeFiles/smc_vuln_tests.dir/tests/smc_vuln_tests.cpp.i
+.PHONY : tests/smc_vuln_tests.cpp.i
+
+tests/smc_vuln_tests.s: tests/smc_vuln_tests.cpp.s
+.PHONY : tests/smc_vuln_tests.s
+
+# target to generate assembly for a file
+tests/smc_vuln_tests.cpp.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/smc_vuln_tests.dir/build.make CMakeFiles/smc_vuln_tests.dir/tests/smc_vuln_tests.cpp.s
+.PHONY : tests/smc_vuln_tests.cpp.s
+
 tests/smc_writer.o: tests/smc_writer.cpp.o
 .PHONY : tests/smc_writer.o
 
@@ -235,8 +282,10 @@ help:
 	@echo "... depend"
 	@echo "... edit_cache"
 	@echo "... rebuild_cache"
+	@echo "... test"
 	@echo "... smc"
 	@echo "... smc_reader"
+	@echo "... smc_vuln_tests"
 	@echo "... smc_writer"
 	@echo "... smc.o"
 	@echo "... smc.i"
@@ -244,6 +293,9 @@ help:
 	@echo "... tests/smc_reader.o"
 	@echo "... tests/smc_reader.i"
 	@echo "... tests/smc_reader.s"
+	@echo "... tests/smc_vuln_tests.o"
+	@echo "... tests/smc_vuln_tests.i"
+	@echo "... tests/smc_vuln_tests.s"
 	@echo "... tests/smc_writer.o"
 	@echo "... tests/smc_writer.i"
 	@echo "... tests/smc_writer.s"
