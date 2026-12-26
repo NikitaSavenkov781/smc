@@ -221,12 +221,13 @@ public:
     // =======================================================================
 
     template <typename T>
-    bool read_smc_data(const std::string& topic_name, T& out, uint64_t* seq_out = nullptr)
+    bool read_smc_data(const std::string& topic_name, T& out, uint64_t* seq_out = nullptr,
+                       bool announce = true)
     {
         static_assert(smc_codec::is_smc_pod<T>::value || smc_codec::codec<T>::enabled,
                       "Data type error: T must be POD or have smc_codec::codec<T>");
         if constexpr (!smc_codec::is_smc_pod<T>::value)
-            return read_serialized_data<T>(topic_name, out, seq_out);
+            return read_serialized_data<T>(topic_name, out, seq_out, announce);
 
         static_assert(std::atomic<uint64_t>::is_always_lock_free, "Atomic must be lock-free for shared memory");
 
@@ -239,7 +240,8 @@ public:
         }
 
         out = T{};
-        announce_subscriber<T>(topic_name);
+        if (announce)
+            announce_subscriber<T>(topic_name);
 
         void* raw_ptr = get_memory_pointer(memory_region_name, sizeof(SharedPacket<T>), false);
         if (raw_ptr == nullptr)
@@ -1246,7 +1248,8 @@ private:
     }
 
     template <typename T>
-    bool read_serialized_data(const std::string& topic_name, T& out, uint64_t* seq_out)
+    bool read_serialized_data(const std::string& topic_name, T& out, uint64_t* seq_out,
+                              bool announce = true)
     {
         out = T{};
         std::string memory_region_name;
@@ -1256,7 +1259,8 @@ private:
             return false;
         }
 
-        announce_subscriber<T>(topic_name);
+        if (announce)
+            announce_subscriber<T>(topic_name);
 
         size_t mapped_size = 0;
         void* raw_ptr = map_existing_region(memory_region_name, mapped_size);

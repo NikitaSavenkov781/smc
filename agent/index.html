@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>smc inspector</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #111418;
+      --panel: #1a1f26;
+      --line: #2c3440;
+      --text: #e8edf2;
+      --muted: #9aa7b5;
+      --accent: #6cb6ff;
+      --ok: #7dcea0;
+      --bad: #e08a8a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 14px/1.45 "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--line);
+    }
+    header h1 { margin: 0; font-size: 18px; font-weight: 600; }
+    header .meta { color: var(--muted); }
+    .layout { display: grid; grid-template-columns: 220px 1fr; min-height: calc(100vh - 54px); }
+    aside { border-right: 1px solid var(--line); padding: 12px; }
+    aside h2, main h2 { margin: 0 0 10px; font-size: 13px; color: var(--muted); font-weight: 600; }
+    .domain, .tab, button.topic {
+      display: block;
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      color: var(--text);
+      border: 0;
+      padding: 8px 10px;
+      cursor: pointer;
+    }
+    .domain.active, .tab.active, tr.selected { background: #243140; }
+    main { padding: 16px 18px 24px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+    .tab { width: auto; border: 1px solid var(--line); }
+    .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+    .card { background: var(--panel); border: 1px solid var(--line); padding: 12px; }
+    .card .n { font-size: 22px; font-weight: 650; }
+    .card .l { color: var(--muted); }
+    table { width: 100%; border-collapse: collapse; background: var(--panel); }
+    th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    tr { cursor: pointer; }
+    .ok { color: var(--ok); }
+    .bad { color: var(--bad); }
+    .detail { margin-top: 16px; background: var(--panel); border: 1px solid var(--line); padding: 12px; }
+    pre { white-space: pre-wrap; margin: 8px 0 0; }
+    .empty { color: var(--muted); padding: 18px 0; }
+    @media (max-width: 800px) {
+      .layout { grid-template-columns: 1fr; }
+      aside { border-right: 0; border-bottom: 1px solid var(--line); }
+      .cards { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>smc inspector</h1>
+    <div class="meta" id="status">подключение...</div>
+  </header>
+  <div class="layout">
+    <aside>
+      <h2>Домены</h2>
+      <div id="domains"></div>
+    </aside>
+    <main>
+      <div class="tabs">
+        <button class="tab active" data-tab="topics">Топики</button>
+        <button class="tab" data-tab="nodes">Узлы</button>
+      </div>
+      <div class="cards">
+        <div class="card"><div class="n" id="topicCount">0</div><div class="l">топики</div></div>
+        <div class="card"><div class="n" id="pubCount">0</div><div class="l">издатели</div></div>
+        <div class="card"><div class="n" id="subCount">0</div><div class="l">подписчики</div></div>
+      </div>
+      <section id="topicsView">
+        <h2>Топики домена</h2>
+        <div id="topics"></div>
+      </section>
+      <section id="nodesView" hidden>
+        <h2>Процессы домена</h2>
+        <div id="nodes"></div>
+      </section>
+      <section class="detail" id="detail" hidden></section>
+    </main>
+  </div>
+  <script>
+    const state = { domain: null, tab: "topics", topic: "" };
+    let refreshSeq = 0;
+    let lastDomainsKey = "";
+    let lastTopicsKey = "";
+    let lastNodesKey = "";
+    let lastDetailKey = "";
+
+    function domainPath(domain) {
+      return encodeURIComponent(domain === "" ? "-" : domain);
+    }
+
+    function domainLabel(domain) {
+      return domain === "" ? "(без домена)" : domain;
+    }
+
+    function escapeHtml(value) {
+      return String(value)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;");
+    }
+
+    async function getJson(url) {
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(url + " " + response.status);
+      return response.json();
+    }
+
+    function renderDomains(domains) {
+      const root = document.getElementById("domains");
+      if (!domains.length) {
+        lastDomainsKey = "";
+        root.innerHTML = '<div class="empty">Реестры пока не найдены</div>';
+        return;
+      }
+      if (state.domain === null || !domains.includes(state.domain)) state.domain = domains[0];
+      const key = JSON.stringify(domains) + "|" + state.domain;
+      if (key === lastDomainsKey) return;
+      lastDomainsKey = key;
+      root.innerHTML = "";
+      for (const domain of domains) {
+        const button = document.createElement("button");
+        button.className = "domain" + (domain === state.domain ? " active" : "");
+        button.dataset.domain = domain;
+        button.textContent = domainLabel(domain);
+        button.onclick = () => {
+          state.domain = domain;
+          state.topic = "";
+          lastTopicsKey = "";
+          lastNodesKey = "";
+          lastDetailKey = "";
+          refresh();
+        };
+        root.appendChild(button);
+      }
+    }
+
+    function renderTopics(payload) {
+      document.getElementById("topicCount").textContent = payload.topics.length;
+      document.getElementById("pubCount").textContent = payload.topics.reduce((n, t) => n + t.publishers, 0);
+      document.getElementById("subCount").textContent = payload.topics.reduce((n, t) => n + t.subscribers, 0);
+      const key = JSON.stringify(payload) + "|" + state.topic;
+      if (key === lastTopicsKey) return;
+      lastTopicsKey = key;
+      const root = document.getElementById("topics");
+      if (!payload.topics.length) {
+        root.innerHTML = '<div class="empty">В этом домене нет живых участников</div>';
+        return;
+      }
+      const rows = payload.topics.map(topic => `
+        <tr data-topic="${escapeHtml(topic.name)}" class="${topic.name === state.topic ? "selected" : ""}">
+          <td>${escapeHtml(topic.name)}</td>
+          <td>${topic.publishers}</td>
+          <td>${topic.subscribers}</td>
+          <td>${escapeHtml(topic.type_hash)}</td>
+          <td class="${topic.publisher_alive ? "ok" : "bad"}">${topic.publisher_alive ? "жив" : "нет"}</td>
+        </tr>`).join("");
+      root.innerHTML = `<table><thead><tr><th>Топик</th><th>Изд.</th><th>Подп.</th><th>Тип</th><th>Писатель</th></tr></thead><tbody>${rows}</tbody></table>`;
+      root.querySelectorAll("tr[data-topic]").forEach(row => {
+        row.onclick = () => { state.topic = row.dataset.topic; lastTopicsKey = ""; lastDetailKey = ""; refresh(); };
+      });
+    }
+
+    function renderNodes(payload) {
+      const key = JSON.stringify(payload);
+      if (key === lastNodesKey) return;
+      lastNodesKey = key;
+      const root = document.getElementById("nodes");
+      if (!payload.nodes.length) {
+        root.innerHTML = '<div class="empty">Живых процессов нет</div>';
+        return;
+      }
+      const rows = payload.nodes.map(node => `
+        <tr>
+          <td>${node.pid}</td>
+          <td>${escapeHtml(node.start_id)}</td>
+          <td>${escapeHtml(node.publishes.join(", ") || "—")}</td>
+          <td>${escapeHtml(node.subscribes.join(", ") || "—")}</td>
+        </tr>`).join("");
+      root.innerHTML = `<table><thead><tr><th>PID</th><th>Start-id</th><th>Публикует</th><th>Читает</th></tr></thead><tbody>${rows}</tbody></table>`;
+    }
+
+    function renderDetail(topic) {
+      const root = document.getElementById("detail");
+      if (!topic) {
+        lastDetailKey = "";
+        root.hidden = true;
+        return;
+      }
+      const key = JSON.stringify(topic);
+      if (key === lastDetailKey) return;
+      lastDetailKey = key;
+      const pubs = topic.publishers.map(p => `pid ${p.pid}, start-id ${escapeHtml(p.start_id)}`).join("<br>") || "—";
+      const subs = topic.subscribers.map(p => `pid ${p.pid}, start-id ${escapeHtml(p.start_id)}`).join("<br>") || "—";
+      const frame = topic.last_frame.available
+        ? `${topic.last_frame.encoding}: ${topic.last_frame.value}`
+        : "кадр недоступен или тип пока не разобран";
+      root.hidden = false;
+      root.innerHTML = `
+        <h2>Топик ${escapeHtml(topic.topic)}</h2>
+        <div>Домен: ${escapeHtml(domainLabel(topic.domain))}</div>
+        <div>Писатель: <span class="${topic.publisher_alive ? "ok" : "bad"}">${topic.publisher_alive ? "жив" : "нет"}</span></div>
+        <div>Хеш типа: ${escapeHtml(topic.type_hash)}</div>
+        <p><strong>Издатели</strong><br>${pubs}</p>
+        <p><strong>Подписчики</strong><br>${subs}</p>
+        <p><strong>Последний кадр</strong></p>
+        <pre>${escapeHtml(frame)}</pre>`;
+    }
+
+    async function refresh() {
+      const seq = ++refreshSeq;
+      try {
+        const health = await getJson("/api/health");
+        const domains = await getJson("/api/domains");
+        if (seq !== refreshSeq) return;
+        renderDomains(domains.domains);
+        if (state.domain === null) {
+          document.getElementById("status").textContent =
+            `${health.machine} · обновлено ${new Date().toLocaleTimeString()}`;
+          return;
+        }
+        const path = domainPath(state.domain);
+        const topics = await getJson(`/api/domains/${path}/topics`);
+        const nodes = await getJson(`/api/domains/${path}/nodes`);
+        if (seq !== refreshSeq) return;
+        renderTopics(topics);
+        renderNodes(nodes);
+        if (state.topic) {
+          const detail = await getJson(`/api/domains/${path}/topics/${encodeURIComponent(state.topic)}`);
+          if (seq !== refreshSeq) return;
+          renderDetail(detail);
+        } else {
+          renderDetail(null);
+        }
+        document.getElementById("status").textContent =
+          `${health.machine} · обновлено ${new Date().toLocaleTimeString()}`;
+      } catch (error) {
+        if (seq !== refreshSeq) return;
+        document.getElementById("status").textContent = "агент недоступен";
+      }
+    }
+
+    document.querySelectorAll(".tab").forEach(tab => {
+      tab.onclick = () => {
+        state.tab = tab.dataset.tab;
+        document.querySelectorAll(".tab").forEach(item => item.classList.toggle("active", item === tab));
+        document.getElementById("topicsView").hidden = state.tab !== "topics";
+        document.getElementById("nodesView").hidden = state.tab !== "nodes";
+      };
+    });
+
+    refresh();
+    setInterval(refresh, 500);
+  </script>
+</body>
+</html>

@@ -56,6 +56,16 @@ if(UNIX AND NOT APPLE)
     target_link_libraries(smc_discovery_tests PRIVATE pthread)
 endif()
 
+add_executable(smc_agent agent/smc_agent.cpp)
+target_link_libraries(smc_agent PRIVATE smc)
+if(WIN32)
+    target_link_libraries(smc_agent PRIVATE ws2_32)
+endif()
+add_custom_command(TARGET smc_agent POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${CMAKE_CURRENT_SOURCE_DIR}/agent/index.html
+            $<TARGET_FILE_DIR:smc_agent>/index.html)
+
 enable_testing()
 add_test(NAME smc_vuln_tests COMMAND smc_vuln_tests)
 add_test(NAME smc_domain_tests COMMAND smc_domain_tests)
