@@ -123,6 +123,20 @@ bool smc::qualified_region_name(const std::string& topic_name, std::string& out)
     return resolve_region_name(topic_name, out);
 }
 
+bool smc::set_node_name(const std::string& name)
+{
+    if (!smc_registry::set_process_node_name(name))
+        return false;
+    sync_registry_domain();
+    registry_.refresh_node_name();
+    return true;
+}
+
+std::string smc::node_name() const
+{
+    return smc_registry::process_node_name();
+}
+
 smc::~smc()
 {
     // Деструктор не берёт mutex — предполагается, что на момент разрушения

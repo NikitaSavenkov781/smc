@@ -20,6 +20,7 @@ int main()
     std::signal(SIGTERM, on_signal);
 
     smc middleware;
+    middleware.set_node_name("demo_reader");
     smc::Subscriber<int> sub(middleware, "demo_topic");
 
     std::cout << "Reader started. Waiting for data on topic demo_topic...\n";

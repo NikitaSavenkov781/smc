@@ -215,7 +215,8 @@ std::string participants_json(const std::vector<smc_registry::Participant>& item
     {
         if (i != 0)
             out << ",";
-        out << "{\"pid\":" << items[i].pid
+        out << "{\"node\":\"" << json_escape(items[i].node) << "\""
+            << ",\"pid\":" << items[i].pid
             << ",\"start_id\":\"" << items[i].start_id << "\""
             << ",\"type_hash\":\"" << hex_u64(items[i].type_hash) << "\"}";
     }
@@ -333,26 +334,31 @@ std::string handle_api(const std::string& path,
     {
         struct Node
         {
+            std::string name;
             uint32_t pid = 0;
             uint64_t start_id = 0;
             std::vector<std::string> publishes;
             std::vector<std::string> subscribes;
         };
         std::vector<Node> nodes;
-        auto find_node = [&](uint32_t pid, uint64_t start_id) -> Node& {
+        auto find_node = [&](const smc_registry::Participant& participant) -> Node& {
             for (auto& node : nodes)
             {
-                if (node.pid == pid && node.start_id == start_id)
+                if (node.pid == participant.pid && node.start_id == participant.start_id)
+                {
+                    if (node.name.empty())
+                        node.name = participant.node;
                     return node;
+                }
             }
-            nodes.push_back(Node{pid, start_id, {}, {}});
+            nodes.push_back(Node{participant.node, participant.pid, participant.start_id, {}, {}});
             return nodes.back();
         };
 
         for (const auto& publisher : lib.list_publishers())
-            add_unique(find_node(publisher.pid, publisher.start_id).publishes, publisher.topic);
+            add_unique(find_node(publisher).publishes, publisher.topic);
         for (const auto& subscriber : lib.list_subscribers())
-            add_unique(find_node(subscriber.pid, subscriber.start_id).subscribes, subscriber.topic);
+            add_unique(find_node(subscriber).subscribes, subscriber.topic);
 
         std::ostringstream out;
         out << "{\"domain\":\"" << json_escape(domain) << "\",\"nodes\":[";
@@ -360,7 +366,8 @@ std::string handle_api(const std::string& path,
         {
             if (i != 0)
                 out << ",";
-            out << "{\"pid\":" << nodes[i].pid
+            out << "{\"node\":\"" << json_escape(nodes[i].name) << "\""
+                << ",\"pid\":" << nodes[i].pid
                 << ",\"start_id\":\"" << nodes[i].start_id << "\""
                 << ",\"publishes\":[";
             for (size_t j = 0; j < nodes[i].publishes.size(); ++j)

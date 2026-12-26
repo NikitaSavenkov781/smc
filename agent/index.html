@@ -195,12 +195,13 @@
       }
       const rows = payload.nodes.map(node => `
         <tr>
+          <td>${escapeHtml(node.node || "—")}</td>
           <td>${node.pid}</td>
           <td>${escapeHtml(node.start_id)}</td>
           <td>${escapeHtml(node.publishes.join(", ") || "—")}</td>
           <td>${escapeHtml(node.subscribes.join(", ") || "—")}</td>
         </tr>`).join("");
-      root.innerHTML = `<table><thead><tr><th>PID</th><th>Start-id</th><th>Публикует</th><th>Читает</th></tr></thead><tbody>${rows}</tbody></table>`;
+      root.innerHTML = `<table><thead><tr><th>Нода</th><th>PID</th><th>Start-id</th><th>Публикует</th><th>Читает</th></tr></thead><tbody>${rows}</tbody></table>`;
     }
 
     function renderDetail(topic) {
@@ -213,8 +214,8 @@
       const key = JSON.stringify(topic);
       if (key === lastDetailKey) return;
       lastDetailKey = key;
-      const pubs = topic.publishers.map(p => `pid ${p.pid}, start-id ${escapeHtml(p.start_id)}`).join("<br>") || "—";
-      const subs = topic.subscribers.map(p => `pid ${p.pid}, start-id ${escapeHtml(p.start_id)}`).join("<br>") || "—";
+      const pubs = topic.publishers.map(p => `${escapeHtml(p.node || "node")} · pid ${p.pid}`).join("<br>") || "—";
+      const subs = topic.subscribers.map(p => `${escapeHtml(p.node || "node")} · pid ${p.pid}`).join("<br>") || "—";
       const frame = topic.last_frame.available
         ? `${topic.last_frame.encoding}: ${topic.last_frame.value}`
         : "кадр недоступен или тип пока не разобран";

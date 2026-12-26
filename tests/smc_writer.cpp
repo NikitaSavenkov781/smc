@@ -21,6 +21,7 @@ int main()
     std::signal(SIGTERM, on_signal);
 
     smc middleware;
+    middleware.set_node_name("demo_writer");
     smc::Publisher<int> pub(middleware, "demo_topic");
 
     std::cout << "Writer started. Topic: demo_topic\n";

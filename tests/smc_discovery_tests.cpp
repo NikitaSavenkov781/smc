@@ -111,6 +111,39 @@ int run_child(int argc, char** argv)
     return 0;
 }
 
+bool has_node(const std::vector<smc_registry::Participant>& participants, const std::string& node)
+{
+    for (const auto& participant : participants)
+    {
+        if (participant.node == node)
+            return true;
+    }
+    return false;
+}
+
+void test_node_name_bound_to_process()
+{
+    const std::string domain = make_id("node");
+    const std::string topic = "named";
+    smc lib(domain);
+
+    const bool named = lib.set_node_name("camera_front");
+    const bool wrote = lib.write_smc_data<int>(topic, 3);
+    const auto publishers = lib.list_publishers(topic);
+    const bool rejected = !lib.set_node_name("bad name");
+
+    const bool ok = named && wrote && rejected &&
+                    lib.node_name() == "camera_front" &&
+                    has_node(publishers, "camera_front") &&
+                    has_pid(publishers, current_pid());
+    report(ok, "node_name_bound_to_process",
+           ok ? "имя ноды записано в реестр вместе с PID процесса"
+              : "реестр не сохранил имя ноды или принял недопустимое имя");
+
+    lib.unlink_region(topic);
+    lib.unlink_registry();
+}
+
 void test_publisher_and_subscriber_visible()
 {
     const std::string domain = make_id("local");
@@ -300,6 +333,7 @@ int main(int argc, char** argv)
         return child;
 
     std::cout << "SMC discovery checks\n";
+    test_node_name_bound_to_process();
     test_publisher_and_subscriber_visible();
     test_wrappers_announce_before_io();
     test_domain_isolation();

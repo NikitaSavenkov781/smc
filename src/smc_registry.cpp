@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <mutex>
 #include <thread>
 
 #ifdef _WIN32
@@ -160,25 +161,6 @@ uint64_t monotonic_ns()
 #endif
 }
 
-bool valid_topic_name(const std::string& topic)
-{
-    if (topic.empty() || topic.size() >= kNameBytes || is_reserved_topic(topic))
-        return false;
-    for (char c : topic)
-    {
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') || c == '_' || c == '-'))
-            return false;
-    }
-    return true;
-}
-
-void copy_topic(char* dst, const std::string& topic)
-{
-    std::memset(dst, 0, kNameBytes);
-    std::memcpy(dst, topic.data(), topic.size());
-}
-
 bool init_header(Header* header)
 {
     uint32_t expected = 0;
@@ -202,6 +184,110 @@ bool init_header(Header* header)
 }
 
 } // namespace
+
+bool valid_ident_name(const std::string& name)
+{
+    if (name.empty() || name.size() >= kNameBytes)
+        return false;
+    for (char c : name)
+    {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return false;
+    }
+    return true;
+}
+
+bool valid_topic_name(const std::string& topic)
+{
+    return valid_ident_name(topic) && !is_reserved_topic(topic);
+}
+
+void copy_name(char* dst, const std::string& name)
+{
+    std::memset(dst, 0, kNameBytes);
+    if (!name.empty())
+        std::memcpy(dst, name.data(), name.size());
+}
+
+std::string read_name(const char* src)
+{
+    size_t n = 0;
+    while (n < kNameBytes && src[n] != '\0')
+        ++n;
+    return std::string(src, n);
+}
+
+std::mutex g_node_mutex;
+std::string g_node_name;
+bool g_node_name_set = false;
+
+std::string default_node_name()
+{
+    std::string path;
+#ifdef _WIN32
+    char buffer[MAX_PATH]{};
+    const DWORD n = ::GetModuleFileNameA(nullptr, buffer, MAX_PATH);
+    if (n > 0 && n < MAX_PATH)
+        path.assign(buffer, n);
+#else
+    char buffer[4096]{};
+    const ssize_t n = ::readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
+    if (n > 0)
+        path.assign(buffer, static_cast<size_t>(n));
+#endif
+
+    const auto slash = path.find_last_of("/\\");
+    std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
+    if (base.size() > 4)
+    {
+        const std::string tail = base.substr(base.size() - 4);
+        if (tail == ".exe" || tail == ".EXE")
+            base.resize(base.size() - 4);
+    }
+
+    std::string cleaned;
+    cleaned.reserve(base.size());
+    for (char c : base)
+    {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-')
+            cleaned.push_back(c);
+        else if (!cleaned.empty() && cleaned.back() != '_')
+            cleaned.push_back('_');
+        if (cleaned.size() + 1 >= kNameBytes)
+            break;
+    }
+    while (!cleaned.empty() && cleaned.back() == '_')
+        cleaned.pop_back();
+    return cleaned.empty() ? "node" : cleaned;
+}
+
+bool valid_node_name(const std::string& name)
+{
+    return valid_ident_name(name);
+}
+
+std::string process_node_name()
+{
+    std::lock_guard<std::mutex> lock(g_node_mutex);
+    if (!g_node_name_set)
+    {
+        g_node_name = default_node_name();
+        g_node_name_set = true;
+    }
+    return g_node_name;
+}
+
+bool set_process_node_name(const std::string& name)
+{
+    if (!valid_node_name(name))
+        return false;
+    std::lock_guard<std::mutex> lock(g_node_mutex);
+    g_node_name = name;
+    g_node_name_set = true;
+    return true;
+}
 
 bool region_name(const std::string& domain, std::string& out)
 {
@@ -272,6 +358,7 @@ bool Registry::announce(Role role, const std::string& topic, uint64_t type_hash)
         {
             entry.refs += 1;
             entry.type_hash = type_hash;
+            copy_name(entry.node, process_node_name());
             unlock_registry(header);
             return true;
         }
@@ -288,7 +375,8 @@ bool Registry::announce(Role role, const std::string& topic, uint64_t type_hash)
     free_slot->start_id = self_start;
     free_slot->type_hash = type_hash;
     free_slot->refs = 1;
-    copy_topic(free_slot->topic, topic);
+    copy_name(free_slot->topic, topic);
+    copy_name(free_slot->node, process_node_name());
     free_slot->state.store(1, std::memory_order_release);
     unlock_registry(header);
     return true;
@@ -333,6 +421,7 @@ bool Registry::retract(Role role, const std::string& topic)
             entry.type_hash = 0;
             entry.refs = 0;
             std::memset(entry.topic, 0, kNameBytes);
+            std::memset(entry.node, 0, kNameBytes);
         }
         unlock_registry(header);
         return true;
@@ -340,6 +429,33 @@ bool Registry::retract(Role role, const std::string& topic)
 
     unlock_registry(header);
     return false;
+}
+
+bool Registry::refresh_node_name()
+{
+    if (!ensure_mapped(false))
+        return true;
+
+    auto* header = static_cast<Header*>(ptr_);
+    if (!lock_registry(header))
+        return false;
+
+    const uint32_t self_pid = current_pid();
+    const uint64_t self_start = current_start_id();
+    const std::string name = process_node_name();
+
+    for (uint32_t i = 0; i < kMaxEntries; ++i)
+    {
+        Entry& entry = header->entries[i];
+        if (entry.state.load(std::memory_order_acquire) == 0)
+            continue;
+        if (entry.pid != self_pid || entry.start_id != self_start)
+            continue;
+        copy_name(entry.node, name);
+    }
+
+    unlock_registry(header);
+    return true;
 }
 
 std::vector<Participant> Registry::list(Role role, const std::string& topic) const
@@ -368,7 +484,8 @@ std::vector<Participant> Registry::list(Role role, const std::string& topic) con
             continue;
 
         Participant participant;
-        participant.topic = entry.topic;
+        participant.topic = read_name(entry.topic);
+        participant.node = read_name(entry.node);
         participant.role = role;
         participant.pid = entry.pid;
         participant.start_id = entry.start_id;
@@ -408,7 +525,7 @@ std::vector<std::string> Registry::topics() const
             }
         }
         if (!seen)
-            result.emplace_back(entry.topic);
+            result.emplace_back(read_name(entry.topic));
     }
 
     unlock_registry(header);
@@ -577,6 +694,7 @@ void Registry::gc_dead_locked(Header* header) const
         entry.type_hash = 0;
         entry.refs = 0;
         std::memset(entry.topic, 0, kNameBytes);
+        std::memset(entry.node, 0, kNameBytes);
     }
 }
 

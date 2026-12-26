@@ -44,6 +44,11 @@ public:
     std::string domain() const;
     bool qualified_region_name(const std::string& topic_name, std::string& out) const;
 
+    // Имя ноды привязано к процессу и видно в реестре вместе с PID.
+    // Если не задано, берётся имя исполняемого файла.
+    bool set_node_name(const std::string& name);
+    std::string node_name() const;
+
     static constexpr uint32_t kDefaultMaxBytes = 4096;
     static constexpr uint32_t kMaxSerializedBytes = 1u << 20;
 

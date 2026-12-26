@@ -31,6 +31,7 @@ int main()
     std::signal(SIGTERM, on_signal);
 
     smc middleware("chat");
+    middleware.set_node_name("alice");
     smc::Subscriber<std::string> sub(middleware, "bob_to_alice");
 
     print_line("Alice started. Domain: chat");

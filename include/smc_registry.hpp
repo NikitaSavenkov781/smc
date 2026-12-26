@@ -10,7 +10,7 @@ namespace smc_registry
 {
 
 constexpr uint32_t kMagic = 0x534D4352u; // 'SMCR'
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;
 constexpr uint32_t kMaxEntries = 256;
 constexpr uint32_t kNameBytes = 64;
 constexpr const char* kReservedTopic = "smc_registry";
@@ -24,6 +24,7 @@ enum class Role : uint32_t
 struct Participant
 {
     std::string topic;
+    std::string node;
     Role role = Role::Publisher;
     uint32_t pid = 0;
     uint64_t start_id = 0;
@@ -41,6 +42,7 @@ struct Entry
     uint64_t start_id = 0;
     uint64_t type_hash = 0;
     char topic[kNameBytes]{};
+    char node[kNameBytes]{};
 };
 
 struct Header
@@ -62,6 +64,9 @@ inline bool is_reserved_topic(const std::string& topic)
 }
 
 bool region_name(const std::string& domain, std::string& out);
+bool valid_node_name(const std::string& name);
+std::string process_node_name();
+bool set_process_node_name(const std::string& name);
 
 class Registry
 {
@@ -80,6 +85,7 @@ public:
 
     bool announce(Role role, const std::string& topic, uint64_t type_hash);
     bool retract(Role role, const std::string& topic);
+    bool refresh_node_name();
     std::vector<Participant> list(Role role, const std::string& topic = {}) const;
     std::vector<std::string> topics() const;
     bool unlink();
