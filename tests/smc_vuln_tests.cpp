@@ -879,6 +879,77 @@ void test_waiters_leak_after_killed_reader()
 #endif
 }
 
+void test_domain_isolation()
+{
+    const std::string topic = make_topic("domain");
+    unlink_topic(topic);
+    unlink_topic(std::string("dom_a.") + topic);
+    unlink_topic(std::string("dom_b.") + topic);
+
+    smc writer_a("dom_a");
+    smc writer_b("dom_b");
+    smc reader_a("dom_a");
+    smc plain;
+
+    const bool wrote_a = writer_a.write_smc_data<int>(topic, 11);
+    const bool wrote_b = writer_b.write_smc_data<int>(topic, 22);
+
+    int from_a = 0;
+    int from_b = 0;
+    int from_plain = 0;
+    const bool read_a = reader_a.read_smc_data<int>(topic, from_a);
+    const bool read_b = writer_b.read_smc_data<int>(topic, from_b);
+    const bool read_plain = plain.read_smc_data<int>(topic, from_plain);
+
+    std::string qualified;
+    const bool named = writer_a.qualified_region_name(topic, qualified) &&
+                       qualified == ("dom_a." + topic);
+
+    writer_a.unlink_region(topic);
+    writer_b.unlink_region(topic);
+    unlink_topic(topic);
+    unlink_topic(std::string("dom_a.") + topic);
+    unlink_topic(std::string("dom_b.") + topic);
+
+    if (wrote_a && wrote_b && read_a && from_a == 11 && read_b && from_b == 22 &&
+        !read_plain && named)
+        report(Outcome::Pass, "domain_isolation",
+               "одинаковый топик в разных доменах открывает разные регионы");
+    else
+        report(Outcome::Fail, "domain_isolation",
+               "домены не изолировали топик или имя региона собрано неверно");
+}
+
+void test_domain_validation()
+{
+    const std::string topic = make_topic("domchk");
+    unlink_topic(topic);
+    unlink_topic(std::string("ok_domain.") + topic);
+
+    smc bad("bad domain");
+    const bool invalid_rejected = !bad.write_smc_data<int>(topic, 1);
+
+    smc lib;
+    const bool set_ok = lib.set_domain("ok_domain");
+    const std::string long_topic(60, 't');
+    const bool too_long_rejected = !lib.write_smc_data<int>(long_topic, 1);
+    const bool dotted_topic_rejected = !lib.write_smc_data<int>("dot.name", 1);
+
+    const bool wrote = lib.write_smc_data<int>(topic, 5);
+    const bool change_after_open_rejected = !lib.set_domain("other");
+
+    lib.unlink_region(topic);
+    unlink_topic(std::string("ok_domain.") + topic);
+
+    if (invalid_rejected && set_ok && too_long_rejected && dotted_topic_rejected &&
+        wrote && change_after_open_rejected)
+        report(Outcome::Pass, "domain_validation",
+               "плохой домен, слишком длинное имя и смена домена после открытия отвергаются");
+    else
+        report(Outcome::Fail, "domain_validation",
+               "проверка домена работает не так, как заявлено");
+}
+
 void test_skip_if_unchanged_keeps_sequence()
 {
     const std::string topic = make_topic("skip");
@@ -925,6 +996,8 @@ int main()
     test_two_writers_overwrite();
     test_wait_for_data_wakeup();
     test_waiters_leak_after_killed_reader();
+    test_domain_isolation();
+    test_domain_validation();
     test_skip_if_unchanged_keeps_sequence();
 
     std::cout << "\nИтого: PASS=" << g_passed

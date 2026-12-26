@@ -6,6 +6,9 @@
     #endif
     #include <windows.h>
     #include <synchapi.h>
+    #ifdef _MSC_VER
+        #pragma comment(lib, "synchronization.lib")
+    #endif
 #else
     #include <sys/mman.h>
     #include <sys/stat.h>
@@ -75,6 +78,48 @@ uint64_t process_start_id_of(uint32_t pid)
 }
 }
 #endif
+
+smc::smc(std::string domain)
+{
+    if (!set_domain(domain))
+        domain_invalid_ = true;
+}
+
+bool smc::set_domain(const std::string& domain)
+{
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    if (!regions_cache_.empty())
+        return false;
+
+    if (domain.empty())
+    {
+        domain_.clear();
+        domain_invalid_ = false;
+        return true;
+    }
+
+    if (!validate_region_name(domain))
+    {
+        domain_invalid_ = true;
+        domain_.clear();
+        return false;
+    }
+
+    domain_ = domain;
+    domain_invalid_ = false;
+    return true;
+}
+
+std::string smc::domain() const
+{
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    return domain_;
+}
+
+bool smc::qualified_region_name(const std::string& topic_name, std::string& out) const
+{
+    return resolve_region_name(topic_name, out);
+}
 
 smc::~smc()
 {
@@ -230,9 +275,10 @@ uint64_t smc::monotonic_time_ns()
 #endif
 }
 
-bool smc::unlink_region(const std::string& memory_region_name)
+bool smc::unlink_region(const std::string& topic_name)
 {
-    if (!validate_region_name(memory_region_name))
+    std::string memory_region_name;
+    if (!resolve_region_name(topic_name, memory_region_name))
         return false;
 
     {
@@ -268,7 +314,7 @@ bool smc::unlink_region(const std::string& memory_region_name)
 
 void* smc::get_memory_pointer(const std::string& name, size_t size, bool create_if_missing)
 {
-    if (!validate_region_name(name))
+    if (!validate_qualified_name(name))
         return nullptr;
 
     // 1. Проверяем кэш: если память уже открыта, отдаём указатель за наносекунду

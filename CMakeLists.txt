@@ -12,6 +12,11 @@ if(UNIX AND NOT APPLE)
     target_link_libraries(smc PUBLIC rt)
 endif()
 
+if(WIN32)
+    # WaitOnAddress / WakeByAddressAll живут в synchronization.
+    target_link_libraries(smc PUBLIC synchronization)
+endif()
+
 add_executable(smc_writer tests/smc_writer.cpp)
 target_link_libraries(smc_writer PRIVATE smc)
 
@@ -24,5 +29,12 @@ if(UNIX AND NOT APPLE)
     target_link_libraries(smc_vuln_tests PRIVATE pthread)
 endif()
 
+add_executable(smc_domain_tests tests/smc_domain_tests.cpp)
+target_link_libraries(smc_domain_tests PRIVATE smc)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(smc_domain_tests PRIVATE pthread)
+endif()
+
 enable_testing()
 add_test(NAME smc_vuln_tests COMMAND smc_vuln_tests)
+add_test(NAME smc_domain_tests COMMAND smc_domain_tests)

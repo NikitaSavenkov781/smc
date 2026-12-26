@@ -29,7 +29,14 @@ class smc
 {
 public:
     smc() = default;
+    explicit smc(std::string domain);
     ~smc();
+
+    // Домен изолирует одинаковые имена топиков. Пустая строка — без префикса.
+    // Менять домен можно только до первого открытия региона.
+    bool set_domain(const std::string& domain);
+    std::string domain() const;
+    bool qualified_region_name(const std::string& topic_name, std::string& out) const;
 
     // Запрещаем копирование/перемещение: mutex и разделяемое состояние
     // не могут быть безопасно скопированы между объектами.
@@ -43,7 +50,7 @@ public:
     // =======================================================================
 
     template <typename T>
-    bool write_smc_data(const std::string& memory_region_name, const T& data, bool skip_if_unchanged = true)
+    bool write_smc_data(const std::string& topic_name, const T& data, bool skip_if_unchanged = true)
     {
         static_assert(std::is_trivially_copyable<T>::value, "Data type error: T must be trivially copyable");
         static_assert(std::is_trivially_default_constructible<T>::value, "Data type error: T must be trivially default-constructible");
@@ -51,7 +58,8 @@ public:
         static_assert(std::atomic<uint64_t>::is_always_lock_free, "Atomic must be lock-free for shared memory");
         static_assert(std::atomic<uint32_t>::is_always_lock_free, "atomic<uint32_t> must be lock-free");
 
-        if (!validate_region_name(memory_region_name))
+        std::string memory_region_name;
+        if (!resolve_region_name(topic_name, memory_region_name))
             return false;
 
         uint64_t current_type_hash = resolve_type_hash<T>(memory_region_name);
@@ -191,14 +199,15 @@ public:
     // =======================================================================
 
     template <typename T>
-    bool read_smc_data(const std::string& memory_region_name, T& out, uint64_t* seq_out = nullptr)
+    bool read_smc_data(const std::string& topic_name, T& out, uint64_t* seq_out = nullptr)
     {
         static_assert(std::is_trivially_copyable<T>::value, "Data type error: T must be trivially copyable");
         static_assert(std::is_trivially_default_constructible<T>::value, "Data type error: T must be trivially default-constructible");
         static_assert(!std::is_pointer<T>::value, "Pointers are not allowed");
         static_assert(std::atomic<uint64_t>::is_always_lock_free, "Atomic must be lock-free for shared memory");
 
-        if (!validate_region_name(memory_region_name))
+        std::string memory_region_name;
+        if (!resolve_region_name(topic_name, memory_region_name))
         {
             out = T{};
             if (seq_out) *seq_out = 0;
@@ -300,10 +309,14 @@ public:
     // =======================================================================
 
     template <typename T>
-    bool has_new_data(const std::string& memory_region_name)
+    bool has_new_data(const std::string& topic_name)
     {
+        std::string memory_region_name;
+        if (!resolve_region_name(topic_name, memory_region_name))
+            return false;
+
         uint64_t current_seq = 0;
-        if (!peek_smc_sequence<T>(memory_region_name, current_seq))
+        if (!peek_smc_sequence<T>(topic_name, current_seq))
             return false;
 
         uint64_t last_seq = 0;
@@ -335,18 +348,20 @@ public:
     //  Стабильный хеш типа (вместо typeid().name())
     // =======================================================================
 
-    void set_type_hash(const std::string& region_name, uint64_t hash)
+    void set_type_hash(const std::string& topic_name, uint64_t hash)
     {
-        if (!validate_region_name(region_name))
+        std::string region_name;
+        if (!resolve_region_name(topic_name, region_name))
             return;
         std::lock_guard<std::mutex> lock(cache_mutex_);
         region_types_[region_name] = hash;
     }
 
     template <typename T>
-    bool publisher_alive(const std::string& memory_region_name)
+    bool publisher_alive(const std::string& topic_name)
     {
-        if (!validate_region_name(memory_region_name))
+        std::string memory_region_name;
+        if (!resolve_region_name(topic_name, memory_region_name))
             return false;
 
         void* raw_ptr = get_memory_pointer(memory_region_name, sizeof(SharedPacket<T>), false);
@@ -368,9 +383,10 @@ public:
     // =======================================================================
 
     template <typename T>
-    std::optional<uint64_t> get_write_time(const std::string& memory_region_name)
+    std::optional<uint64_t> get_write_time(const std::string& topic_name)
     {
-        if (!validate_region_name(memory_region_name))
+        std::string memory_region_name;
+        if (!resolve_region_name(topic_name, memory_region_name))
             return std::nullopt;
 
         void* raw_ptr = get_memory_pointer(memory_region_name, sizeof(SharedPacket<T>), false);
@@ -512,7 +528,9 @@ private:
     std::unordered_map<std::string, RegionInfo> regions_cache_;
     std::unordered_map<std::string, uint64_t> last_read_seq_;
     std::unordered_map<std::string, uint64_t> region_types_; // хеш типа по имени региона
-    mutable std::mutex cache_mutex_; // защищает все три map-а
+    std::string domain_;
+    bool domain_invalid_ = false;
+    mutable std::mutex cache_mutex_; // защищает maps и domain_
 
     void* get_memory_pointer(const std::string& name, size_t size, bool create_if_missing);
 
@@ -529,14 +547,53 @@ private:
         return true;
     }
 
+    static bool validate_qualified_name(const std::string& name)
+    {
+        if (name.empty() || name.size() > 64)
+            return false;
+
+        const auto dot = name.find('.');
+        if (dot == std::string::npos)
+            return validate_region_name(name);
+        if (name.find('.', dot + 1) != std::string::npos)
+            return false;
+
+        return validate_region_name(name.substr(0, dot)) &&
+               validate_region_name(name.substr(dot + 1));
+    }
+
+    bool resolve_region_name(const std::string& name, std::string& qualified) const
+    {
+        qualified.clear();
+        if (!validate_region_name(name))
+            return false;
+
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        if (domain_invalid_)
+            return false;
+
+        if (domain_.empty())
+        {
+            qualified = name;
+            return true;
+        }
+
+        if (domain_.size() + 1 + name.size() > 64)
+            return false;
+
+        qualified = domain_ + "." + name;
+        return true;
+    }
+
     template <typename T>
-    bool peek_smc_sequence(const std::string& memory_region_name, uint64_t& seq_out)
+    bool peek_smc_sequence(const std::string& topic_name, uint64_t& seq_out)
     {
         static_assert(std::is_trivially_copyable<T>::value, "Data type error: T must be trivially copyable");
         static_assert(std::atomic<uint64_t>::is_always_lock_free, "Atomic must be lock-free for shared memory");
 
         seq_out = 0;
-        if (!validate_region_name(memory_region_name))
+        std::string memory_region_name;
+        if (!resolve_region_name(topic_name, memory_region_name))
             return false;
 
         void* raw_ptr = get_memory_pointer(memory_region_name, sizeof(SharedPacket<T>), false);
@@ -692,7 +749,7 @@ private:
     }
 
     template <typename T>
-    bool wait_for_new_data_impl(const std::string& memory_region_name,
+    bool wait_for_new_data_impl(const std::string& topic_name,
                                 std::chrono::milliseconds timeout,
                                 const uint64_t* last_seq_override)
     {
@@ -700,7 +757,8 @@ private:
         static_assert(std::atomic<uint64_t>::is_always_lock_free, "Atomic must be lock-free for shared memory");
         static_assert(std::atomic<uint32_t>::is_always_lock_free, "atomic<uint32_t> must be lock-free");
 
-        if (!validate_region_name(memory_region_name))
+        std::string memory_region_name;
+        if (!resolve_region_name(topic_name, memory_region_name))
             return false;
 
         const auto start = std::chrono::steady_clock::now();
@@ -737,7 +795,7 @@ private:
         while (true)
         {
             uint64_t current_seq = 0;
-            if (peek_smc_sequence<T>(memory_region_name, current_seq) && has_fresh(current_seq))
+            if (peek_smc_sequence<T>(topic_name, current_seq) && has_fresh(current_seq))
                 return true;
 
             int left_ms = remaining_ms();
@@ -759,7 +817,7 @@ private:
             packet->waiters.fetch_add(1u, std::memory_order_acq_rel);
 
             current_seq = 0;
-            if (peek_smc_sequence<T>(memory_region_name, current_seq) && has_fresh(current_seq))
+            if (peek_smc_sequence<T>(topic_name, current_seq) && has_fresh(current_seq))
             {
                 packet->waiters.fetch_sub(1u, std::memory_order_acq_rel);
                 return true;
@@ -767,7 +825,7 @@ private:
 
             uint32_t observed = packet->notify_seq.load(std::memory_order_acquire);
             current_seq = 0;
-            if (peek_smc_sequence<T>(memory_region_name, current_seq) && has_fresh(current_seq))
+            if (peek_smc_sequence<T>(topic_name, current_seq) && has_fresh(current_seq))
             {
                 packet->waiters.fetch_sub(1u, std::memory_order_acq_rel);
                 return true;
