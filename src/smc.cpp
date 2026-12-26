@@ -312,6 +312,97 @@ bool smc::unlink_region(const std::string& topic_name)
 #endif
 }
 
+void* smc::map_existing_region(const std::string& name, size_t& mapped_size)
+{
+    mapped_size = 0;
+    if (!validate_qualified_name(name))
+        return nullptr;
+
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        auto it = regions_cache_.find(name);
+        if (it != regions_cache_.end())
+        {
+            mapped_size = it->second.size;
+            return it->second.ptr;
+        }
+    }
+
+    RegionInfo info;
+#ifdef _WIN32
+    HANDLE hMapFile = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name.c_str());
+    if (hMapFile == nullptr)
+        return nullptr;
+
+    void* ptr = MapViewOfFile(hMapFile, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (ptr == nullptr)
+    {
+        CloseHandle(hMapFile);
+        return nullptr;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (::VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0 || mbi.RegionSize == 0)
+    {
+        UnmapViewOfFile(ptr);
+        CloseHandle(hMapFile);
+        return nullptr;
+    }
+
+    info.handle = hMapFile;
+    info.ptr = ptr;
+    info.size = static_cast<size_t>(mbi.RegionSize);
+#else
+    std::string posix_name = "/" + name;
+    int fd = shm_open(posix_name.c_str(), O_RDWR, 0600);
+    if (fd == -1)
+        return nullptr;
+
+    struct stat st;
+    if (fstat(fd, &st) == -1 || st.st_size <= 0)
+    {
+        close(fd);
+        return nullptr;
+    }
+
+    void* ptr = mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED)
+    {
+        close(fd);
+        return nullptr;
+    }
+
+    info.fd = fd;
+    info.ptr = ptr;
+    info.size = static_cast<size_t>(st.st_size);
+#endif
+
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        auto it = regions_cache_.find(name);
+        if (it != regions_cache_.end())
+        {
+#ifdef _WIN32
+            if (info.ptr)
+                UnmapViewOfFile(info.ptr);
+            if (info.handle)
+                CloseHandle(info.handle);
+#else
+            if (info.ptr)
+                munmap(info.ptr, info.size);
+            if (info.fd != -1)
+                close(info.fd);
+#endif
+            mapped_size = it->second.size;
+            return it->second.ptr;
+        }
+        regions_cache_[name] = info;
+    }
+
+    mapped_size = info.size;
+    return info.ptr;
+}
+
 void* smc::get_memory_pointer(const std::string& name, size_t size, bool create_if_missing)
 {
     if (!validate_qualified_name(name))
