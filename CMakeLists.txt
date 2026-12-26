@@ -4,7 +4,7 @@ project(smc VERSION 0.1.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-add_library(smc STATIC src/smc.cpp)
+add_library(smc STATIC src/smc.cpp src/smc_registry.cpp)
 
 target_include_directories(smc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
@@ -50,7 +50,14 @@ endif()
 add_executable(smc_codec_tests tests/smc_codec_tests.cpp)
 target_link_libraries(smc_codec_tests PRIVATE smc)
 
+add_executable(smc_discovery_tests tests/smc_discovery_tests.cpp)
+target_link_libraries(smc_discovery_tests PRIVATE smc)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(smc_discovery_tests PRIVATE pthread)
+endif()
+
 enable_testing()
 add_test(NAME smc_vuln_tests COMMAND smc_vuln_tests)
 add_test(NAME smc_domain_tests COMMAND smc_domain_tests)
 add_test(NAME smc_codec_tests COMMAND smc_codec_tests)
+add_test(NAME smc_discovery_tests COMMAND smc_discovery_tests)

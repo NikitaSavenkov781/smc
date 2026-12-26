@@ -88,13 +88,14 @@ smc::smc(std::string domain)
 bool smc::set_domain(const std::string& domain)
 {
     std::lock_guard<std::mutex> lock(cache_mutex_);
-    if (!regions_cache_.empty())
+    if (!regions_cache_.empty() || registry_.mapped())
         return false;
 
     if (domain.empty())
     {
         domain_.clear();
         domain_invalid_ = false;
+        registry_.set_domain(domain_);
         return true;
     }
 
@@ -107,6 +108,7 @@ bool smc::set_domain(const std::string& domain)
 
     domain_ = domain;
     domain_invalid_ = false;
+    registry_.set_domain(domain_);
     return true;
 }
 
@@ -125,6 +127,8 @@ smc::~smc()
 {
     // Деструктор не берёт mutex — предполагается, что на момент разрушения
     // объекта других обращений к нему нет (стандартное соглашение C++).
+    retract_announcements();
+
     for (auto& pair : regions_cache_)
     {
         RegionInfo& info = pair.second;
@@ -310,6 +314,30 @@ bool smc::unlink_region(const std::string& topic_name)
     std::string posix_name = "/" + memory_region_name;
     return ::shm_unlink(posix_name.c_str()) == 0 || errno == ENOENT;
 #endif
+}
+
+bool smc::unlink_registry()
+{
+    sync_registry_domain();
+    return registry_.unlink();
+}
+
+std::vector<smc_registry::Participant> smc::list_publishers(const std::string& topic) const
+{
+    sync_registry_domain();
+    return registry_.list(smc_registry::Role::Publisher, topic);
+}
+
+std::vector<smc_registry::Participant> smc::list_subscribers(const std::string& topic) const
+{
+    sync_registry_domain();
+    return registry_.list(smc_registry::Role::Subscriber, topic);
+}
+
+std::vector<std::string> smc::list_topics() const
+{
+    sync_registry_domain();
+    return registry_.topics();
 }
 
 void* smc::map_existing_region(const std::string& name, size_t& mapped_size)

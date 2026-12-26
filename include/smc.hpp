@@ -8,6 +8,7 @@
 #include <type_traits>
 #include <typeinfo>
 #include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 #include <chrono>
 #include <optional>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include "smc_codec.hpp"
+#include "smc_registry.hpp"
 
 // ---------------------------------------------------------------------------
 // Опциональная тайм‑синхронизация.
@@ -177,6 +179,7 @@ public:
                 std::memcmp(&packet->payload[published], &data, sizeof(T)) == 0)
             {
                 packet->sequence.store(locked_seq - 1, std::memory_order_release);
+                announce_publisher<T>(topic_name);
                 return true;
             }
         }
@@ -200,6 +203,7 @@ public:
 
         packet->sequence.store(locked_seq + 1, std::memory_order_release);
         notify_waiters(packet);
+        announce_publisher<T>(topic_name);
         return true;
     }
 
@@ -235,6 +239,8 @@ public:
         }
 
         out = T{};
+        announce_subscriber<T>(topic_name);
+
         void* raw_ptr = get_memory_pointer(memory_region_name, sizeof(SharedPacket<T>), false);
         if (raw_ptr == nullptr)
         {
@@ -335,6 +341,8 @@ public:
         if (!resolve_region_name(topic_name, memory_region_name))
             return false;
 
+        announce_subscriber<T>(topic_name);
+
         uint64_t current_seq = 0;
         if (!peek_smc_sequence<T>(topic_name, current_seq))
             return false;
@@ -413,6 +421,11 @@ public:
     }
 
     bool unlink_region(const std::string& memory_region_name);
+    bool unlink_registry();
+
+    std::vector<smc_registry::Participant> list_publishers(const std::string& topic = {}) const;
+    std::vector<smc_registry::Participant> list_subscribers(const std::string& topic = {}) const;
+    std::vector<std::string> list_topics() const;
 
     // =======================================================================
     //  Метка времени записи (только при SMC_ENABLE_TIMESYNC)
@@ -510,7 +523,10 @@ public:
     public:
         Publisher(smc& middleware, std::string region_name,
                   uint32_t max_bytes = kDefaultMaxBytes)
-            : middleware_(middleware), region_name_(std::move(region_name)), max_bytes_(max_bytes) {}
+            : middleware_(middleware), region_name_(std::move(region_name)), max_bytes_(max_bytes)
+        {
+            middleware_.announce_publisher<T>(region_name_);
+        }
 
         bool write(const T& data)
         {
@@ -531,7 +547,10 @@ public:
     {
     public:
         Subscriber(smc& middleware, std::string region_name)
-            : middleware_(middleware), region_name_(std::move(region_name)), last_seq_(0) {}
+            : middleware_(middleware), region_name_(std::move(region_name)), last_seq_(0)
+        {
+            middleware_.announce_subscriber<T>(region_name_);
+        }
 
         bool read(T& data)
         {
@@ -626,9 +645,12 @@ private:
     std::unordered_map<std::string, RegionInfo> regions_cache_;
     std::unordered_map<std::string, uint64_t> last_read_seq_;
     std::unordered_map<std::string, uint64_t> region_types_; // хеш типа по имени региона
+    std::unordered_set<std::string> announced_publishers_;
+    std::unordered_set<std::string> announced_subscribers_;
     std::string domain_;
     bool domain_invalid_ = false;
     mutable std::mutex cache_mutex_; // защищает maps и domain_
+    mutable smc_registry::Registry registry_;
 
     void* get_memory_pointer(const std::string& name, size_t size, bool create_if_missing);
     void* map_existing_region(const std::string& name, size_t& mapped_size);
@@ -636,6 +658,8 @@ private:
     static bool validate_region_name(const std::string& name)
     {
         if (name.empty() || name.size() > 64)
+            return false;
+        if (smc_registry::is_reserved_topic(name))
             return false;
         for (char c : name)
         {
@@ -682,6 +706,80 @@ private:
 
         qualified = domain_ + "." + name;
         return true;
+    }
+
+    void sync_registry_domain() const
+    {
+        std::string current_domain;
+        {
+            std::lock_guard<std::mutex> lock(cache_mutex_);
+            current_domain = domain_;
+        }
+        if (!registry_.mapped())
+            registry_.set_domain(current_domain);
+    }
+
+    template <typename T>
+    uint64_t discovery_type_hash(const std::string& topic_name)
+    {
+        std::string memory_region_name;
+        if (!resolve_region_name(topic_name, memory_region_name))
+            return 0;
+        if constexpr (smc_codec::is_smc_pod<T>::value)
+            return resolve_type_hash<T>(memory_region_name);
+        else
+            return resolve_serialized_type_hash<T>(memory_region_name);
+    }
+
+    template <typename T>
+    void announce_publisher(const std::string& topic_name)
+    {
+        announce_role<T>(smc_registry::Role::Publisher, topic_name, announced_publishers_);
+    }
+
+    template <typename T>
+    void announce_subscriber(const std::string& topic_name)
+    {
+        announce_role<T>(smc_registry::Role::Subscriber, topic_name, announced_subscribers_);
+    }
+
+    template <typename T>
+    void announce_role(smc_registry::Role role, const std::string& topic_name,
+                       std::unordered_set<std::string>& announced)
+    {
+        {
+            std::lock_guard<std::mutex> lock(cache_mutex_);
+            if (domain_invalid_ || announced.find(topic_name) != announced.end())
+                return;
+        }
+
+        const uint64_t type_hash = discovery_type_hash<T>(topic_name);
+        if (type_hash == 0)
+            return;
+
+        sync_registry_domain();
+        if (!registry_.announce(role, topic_name, type_hash))
+            return;
+
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        announced.insert(topic_name);
+    }
+
+    void retract_announcements()
+    {
+        std::unordered_set<std::string> publishers;
+        std::unordered_set<std::string> subscribers;
+        {
+            std::lock_guard<std::mutex> lock(cache_mutex_);
+            publishers.swap(announced_publishers_);
+            subscribers.swap(announced_subscribers_);
+        }
+
+        sync_registry_domain();
+        for (const auto& topic : publishers)
+            registry_.retract(smc_registry::Role::Publisher, topic);
+        for (const auto& topic : subscribers)
+            registry_.retract(smc_registry::Role::Subscriber, topic);
     }
 
     template <typename T>
@@ -864,6 +962,8 @@ private:
         std::string memory_region_name;
         if (!resolve_region_name(topic_name, memory_region_name))
             return false;
+
+        announce_subscriber<T>(topic_name);
 
         const auto start = std::chrono::steady_clock::now();
         const bool wait_forever = timeout.count() < 0;
@@ -1114,6 +1214,7 @@ private:
                             encoded.data(), encoded_size) == 0)
             {
                 header->sequence.store(locked_seq - 1, std::memory_order_release);
+                announce_publisher<T>(topic_name);
                 return true;
             }
         }
@@ -1140,6 +1241,7 @@ private:
 #endif
         header->sequence.store(locked_seq + 1, std::memory_order_release);
         notify_waiters(header);
+        announce_publisher<T>(topic_name);
         return true;
     }
 
@@ -1153,6 +1255,8 @@ private:
             if (seq_out) *seq_out = 0;
             return false;
         }
+
+        announce_subscriber<T>(topic_name);
 
         size_t mapped_size = 0;
         void* raw_ptr = map_existing_region(memory_region_name, mapped_size);
