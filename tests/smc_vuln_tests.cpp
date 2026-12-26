@@ -82,13 +82,16 @@ void unlink_topic(const std::string& name)
 #endif
 }
 
-// Повтор раскладки SharedPacket<int> без SMC_ENABLE_TIMESYNC.
+// Повтор раскладки SharedPacket<int>.
 // Нужен, чтобы тесты могли смотреть и портить поля сегмента напрямую.
 struct PacketInt
 {
     std::atomic<uint64_t> sequence{0};
     std::atomic<uint32_t> data_size{0};
     std::atomic<uint64_t> type_hash{0};
+#ifdef SMC_ENABLE_TIMESYNC
+    std::atomic<uint64_t> timestamp{0};
+#endif
     std::atomic<uint32_t> writer_pid{0};
     std::atomic<uint64_t> writer_start_id{0};
     std::atomic<uint64_t> writer_lock_seq{0};

@@ -175,10 +175,11 @@
           <td>${escapeHtml(topic.name)}</td>
           <td>${topic.publishers}</td>
           <td>${topic.subscribers}</td>
-          <td>${escapeHtml(topic.type_hash)}</td>
+          <td>${escapeHtml(topic.type || "—")}</td>
+          <td>${escapeHtml(topic.timestamp || "—")}</td>
           <td class="${topic.publisher_alive ? "ok" : "bad"}">${topic.publisher_alive ? "жив" : "нет"}</td>
         </tr>`).join("");
-      root.innerHTML = `<table><thead><tr><th>Топик</th><th>Изд.</th><th>Подп.</th><th>Тип</th><th>Писатель</th></tr></thead><tbody>${rows}</tbody></table>`;
+      root.innerHTML = `<table><thead><tr><th>Топик</th><th>Изд.</th><th>Подп.</th><th>Тип</th><th>Таймстеп</th><th>Писатель</th></tr></thead><tbody>${rows}</tbody></table>`;
       root.querySelectorAll("tr[data-topic]").forEach(row => {
         row.onclick = () => { state.topic = row.dataset.topic; lastTopicsKey = ""; lastDetailKey = ""; refresh(); };
       });
@@ -224,6 +225,8 @@
         <h2>Топик ${escapeHtml(topic.topic)}</h2>
         <div>Домен: ${escapeHtml(domainLabel(topic.domain))}</div>
         <div>Писатель: <span class="${topic.publisher_alive ? "ok" : "bad"}">${topic.publisher_alive ? "жив" : "нет"}</span></div>
+        <div>Тип: ${escapeHtml(topic.type || "—")}</div>
+        <div>Таймстеп: ${escapeHtml(topic.timestamp || "—")}</div>
         <div>Хеш типа: ${escapeHtml(topic.type_hash)}</div>
         <p><strong>Издатели</strong><br>${pubs}</p>
         <p><strong>Подписчики</strong><br>${subs}</p>

@@ -916,6 +916,22 @@ private:
         return hash;
     }
 
+public:
+    // Хеш типа по умолчанию: для POD это FNV-1a от typeid(T).name(),
+    // для сериализуемых типов — FNV-1a от codec<T>::schema().
+    template <typename T>
+    static uint64_t default_type_hash()
+    {
+        static_assert(smc_codec::is_smc_pod<T>::value || smc_codec::codec<T>::enabled,
+                      "Data type error: T must be POD or have smc_codec::codec<T>");
+        if constexpr (smc_codec::is_smc_pod<T>::value)
+            return compute_type_hash<T>();
+        else
+            return hash_schema(smc_codec::codec<T>::schema());
+    }
+
+private:
+
     template <typename T>
     uint64_t resolve_type_hash(const std::string& region_name)
     {

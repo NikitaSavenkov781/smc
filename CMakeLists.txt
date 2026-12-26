@@ -7,6 +7,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_library(smc STATIC src/smc.cpp src/smc_registry.cpp)
 
 target_include_directories(smc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# Инспектор показывает время записи; все цели этой сборки должны видеть одно поле timestamp.
+target_compile_definitions(smc PUBLIC SMC_ENABLE_TIMESYNC)
 
 if(UNIX AND NOT APPLE)
     target_link_libraries(smc PUBLIC rt)

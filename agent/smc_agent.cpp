@@ -1,10 +1,14 @@
 #include "smc.hpp"
+#include "smc_codec.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -64,6 +68,38 @@ std::string hex_u64(uint64_t value)
     std::ostringstream out;
     out << "0x" << std::hex << value;
     return out.str();
+}
+
+std::string type_name_for_hash(uint64_t hash)
+{
+    if (hash == 0)
+        return "";
+    if (hash == smc::default_type_hash<bool>())
+        return "bool";
+    if (hash == smc::default_type_hash<char>())
+        return "char";
+    if (hash == smc::default_type_hash<int>())
+        return "int";
+    if (hash == smc::default_type_hash<unsigned>())
+        return "unsigned";
+    if (hash == smc::default_type_hash<float>())
+        return "float";
+    if (hash == smc::default_type_hash<double>())
+        return "double";
+    if (hash == smc::default_type_hash<std::int32_t>() &&
+        smc::default_type_hash<std::int32_t>() != smc::default_type_hash<int>())
+        return "int32_t";
+    if (hash == smc::default_type_hash<std::int64_t>())
+        return "int64_t";
+    if (hash == smc::default_type_hash<std::uint64_t>())
+        return "uint64_t";
+    if (hash == smc::default_type_hash<std::string>())
+        return "std::string";
+    if (hash == smc::default_type_hash<std::vector<int>>())
+        return "std::vector<POD>";
+    if (hash == smc::default_type_hash<std::vector<std::string>>())
+        return "std::vector<std::string>";
+    return "неизвестный";
 }
 
 std::string url_decode(const std::string& value)
@@ -232,6 +268,22 @@ struct FrameView
     bool publisher_alive = false;
 };
 
+std::string topic_type_name(uint64_t hash, const FrameView& frame)
+{
+    const std::string named = type_name_for_hash(hash);
+    if (!named.empty() && named != "неизвестный")
+        return named;
+    if (frame.available)
+    {
+        if (frame.encoding == "string")
+            return "std::string";
+        if (frame.encoding == "int")
+            return "int";
+        return frame.encoding;
+    }
+    return named.empty() ? "—" : named;
+}
+
 FrameView read_frame(smc& lib, const std::string& topic)
 {
     FrameView frame;
@@ -262,6 +314,70 @@ FrameView read_frame(smc& lib, const std::string& topic)
     return frame;
 }
 
+std::string format_write_time(uint64_t timestamp_ns)
+{
+    const std::time_t seconds = static_cast<std::time_t>(timestamp_ns / 1000000000ULL);
+    const unsigned millis = static_cast<unsigned>((timestamp_ns / 1000000ULL) % 1000ULL);
+    std::tm local{};
+#ifdef _WIN32
+    if (localtime_s(&local, &seconds) != 0)
+        return "";
+#else
+    if (localtime_r(&seconds, &local) == nullptr)
+        return "";
+#endif
+    char buffer[32]{};
+    std::snprintf(buffer, sizeof(buffer), "%02d:%02d:%02d.%03u",
+                  local.tm_hour, local.tm_min, local.tm_sec, millis);
+    return buffer;
+}
+
+std::optional<uint64_t> read_write_time(smc& lib, const std::string& topic, const std::string& type)
+{
+    // Сначала сериализованный вид: иначе короткий map int испортит кэш региона.
+    if (type == "std::string" || type == "std::vector<POD>" || type == "std::vector<std::string>" ||
+        type.empty() || type == "—" || type == "неизвестный")
+    {
+        if (auto ts = lib.get_write_time<std::string>(topic))
+            return ts;
+        if (auto ts = lib.get_write_time<std::vector<std::string>>(topic))
+            return ts;
+        if (auto ts = lib.get_write_time<std::vector<int>>(topic))
+            return ts;
+    }
+    if (type == "int" || type.empty() || type == "—" || type == "неизвестный")
+    {
+        if (auto ts = lib.get_write_time<int>(topic))
+            return ts;
+    }
+    if (type == "float")
+        return lib.get_write_time<float>(topic);
+    if (type == "double")
+        return lib.get_write_time<double>(topic);
+    if (type == "bool")
+        return lib.get_write_time<bool>(topic);
+    if (type == "char")
+        return lib.get_write_time<char>(topic);
+    if (type == "unsigned")
+        return lib.get_write_time<unsigned>(topic);
+    if (type == "int64_t")
+        return lib.get_write_time<std::int64_t>(topic);
+    if (type == "uint64_t")
+        return lib.get_write_time<std::uint64_t>(topic);
+    if (type != "int")
+        return lib.get_write_time<int>(topic);
+    return std::nullopt;
+}
+
+std::string timestamp_json_fields(smc& lib, const std::string& topic, const std::string& type)
+{
+    const auto ts = read_write_time(lib, topic, type);
+    if (!ts || *ts == 0)
+        return ",\"timestamp_ns\":\"\",\"timestamp\":\"\"";
+    return ",\"timestamp_ns\":\"" + std::to_string(*ts) + "\""
+           ",\"timestamp\":\"" + json_escape(format_write_time(*ts)) + "\"";
+}
+
 std::string topic_summary_json(smc& lib, const std::string& topic)
 {
     const auto publishers = lib.list_publishers(topic);
@@ -269,12 +385,15 @@ std::string topic_summary_json(smc& lib, const std::string& topic)
     const uint64_t type_hash = !publishers.empty() ? publishers.front().type_hash
                              : (!subscribers.empty() ? subscribers.front().type_hash : 0);
     const FrameView frame = read_frame(lib, topic);
+    const std::string type = topic_type_name(type_hash, frame);
 
     std::ostringstream out;
     out << "{\"name\":\"" << json_escape(topic) << "\""
         << ",\"publishers\":" << publishers.size()
         << ",\"subscribers\":" << subscribers.size()
+        << ",\"type\":\"" << json_escape(type) << "\""
         << ",\"type_hash\":\"" << hex_u64(type_hash) << "\""
+        << timestamp_json_fields(lib, topic, type)
         << ",\"publisher_alive\":" << (frame.publisher_alive ? "true" : "false")
         << "}";
     return out.str();
@@ -398,11 +517,14 @@ std::string handle_api(const std::string& path,
         const uint64_t type_hash = !publishers.empty() ? publishers.front().type_hash
                                  : (!subscribers.empty() ? subscribers.front().type_hash : 0);
         const FrameView frame = read_frame(lib, topic);
+        const std::string type = topic_type_name(type_hash, frame);
 
         std::ostringstream out;
         out << "{\"domain\":\"" << json_escape(domain) << "\""
             << ",\"topic\":\"" << json_escape(topic) << "\""
+            << ",\"type\":\"" << json_escape(type) << "\""
             << ",\"type_hash\":\"" << hex_u64(type_hash) << "\""
+            << timestamp_json_fields(lib, topic, type)
             << ",\"publisher_alive\":" << (frame.publisher_alive ? "true" : "false")
             << ",\"publishers\":" << participants_json(publishers)
             << ",\"subscribers\":" << participants_json(subscribers)
